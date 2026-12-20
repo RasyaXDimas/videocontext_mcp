@@ -854,6 +854,7 @@ def _decode_audio_cached(path: str) -> np.ndarray:
     with _AUDIO_CACHE_LOCK:
         if path not in _AUDIO_CACHE:
             _AUDIO_CACHE.clear()  # ponytail: keep only the latest file (~4 MB per audio minute)
+            # PyAV: 6.3 s for 51 min; the ffmpeg CLI piped s16le took 12.6 s (same samples).
             _AUDIO_CACHE[path] = decode_audio(path)
         return _AUDIO_CACHE[path]
 
@@ -927,6 +928,7 @@ def analyze_video_file(
     source_metadata: dict[str, Any] | None = None,
     subtitles: dict[str, Any] | None = None,
     proxy_path: str | None = None,
+    audio_cache_key: str | None = None,
 ) -> dict[str, Any]:
     """Visual scenes (OCR + captions) and speech, merged into one timeline.
 
@@ -970,9 +972,13 @@ def analyze_video_file(
             return re.sub(r"https?://\S+", " ", " ".join(parts))
 
         t_audio = time.perf_counter()
+        cached_audio = load_result(audio_cache_key) if audio_cache_key and not subtitles else None
         if subtitles:
             audio_result = _subtitle_audio_result(subtitles)
             audio_result["waktu"] = {}
+        elif cached_audio:  # same video + Whisper settings, other visual params: skip Whisper
+            audio_result = cached_audio
+            audio_result["waktu"] = {"dari_arsip": True}
         else:
             audio_result = transcribe_audio_detailed(
                 audio_path if audio_path and os.path.exists(audio_path) else video_path,
@@ -981,6 +987,8 @@ def analyze_video_file(
                 task=task,
                 context_text=context_text,
             )
+            if audio_cache_key and audio_result.get("status") != "empty":
+                save_result(audio_cache_key, audio_result)
         audio_timings = audio_result.get("waktu") or {}
         _tick(audio_timings, "total", t_audio)
         visual_result = visual_future.result()
@@ -1208,6 +1216,8 @@ def analyze_video_url(
         source_metadata=source_metadata(info),
         subtitles=subtitles,
         proxy_path=proxy,
+        # The archive key holds every param, so changing only max_scenes used to re-run Whisper.
+        audio_cache_key="audio|" + valid_url + "|" + repr((whisper_model or _env_str("WHISPER_MODEL", "base"), language, task)),
     )
     result["metadata"]["dianalisis_pada"] = time.strftime("%Y-%m-%d %H:%M")
     result["waktu_proses_detik"] = {
