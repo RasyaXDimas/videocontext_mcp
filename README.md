@@ -10,18 +10,22 @@ Everything runs locally. No API keys, no cloud calls besides downloading the vid
 
 - **One merged timeline**: each scene carries its on-screen text and the speech heard while it was on screen.
 - **Smart keyframes**: scene-cut detection + periodic sampling + final frame, deduplicated and ranked by change and text density. Long videos get proportionally more scenes.
-- **Accurate on-screen text**: RapidOCR (PP-OCR) reads slides, charts, and code; BLIP captions are used only when a frame has no readable text.
+- **Token-cheap images**: a timestamped **contact sheet** shows every scene (16 per image, ~800 tokens), plus a few large detail frames picked for faces/close-ups, readable text and sharpness. Black/fade frames are never sent.
+- **Accurate on-screen text**: RapidOCR (PP-OCR) reads slides, charts, and code. Text recurring on most scenes (logos, watermarks, footers) is reported once instead of per scene.
+- **Scene descriptions**: [Florence-2](https://huggingface.co/florence-community/Florence-2-base) captions every scene, so the agent knows what happens even when text is on screen.
 - **Speech that skips the heavy work when it can**: uses the platform's own subtitles (manual or original-language ASR, never machine translations), and falls back to [faster-whisper](https://github.com/SYSTRAN/faster-whisper) with VAD and batched GPU decoding.
 - **Robust language detection**: when audio language ID is unsure, the title, description, and OCR text break the tie.
 - **Hallucination filtering**: drops non-speech / low-confidence / looping Whisper segments and reports transcript reliability.
 - **Zoom in later**: `extract_video_frames` grabs sharp frames at any second, reusing the cached download.
+- **Long videos stay small**: past ~30 min of speech the transcript becomes chapters (platform chapters, or embedding-based topic segmentation) with verbatim key sentences picked by MMR, speaker labels (WavLM diarization) and key quotes: a 2.4 h podcast drops from ~39k to ~10k text tokens. `get_transcript_range` and `search_transcript` fetch the exact words on demand; with them an agent answered 30/30 test questions at ~1 call per question.
+- **Fast scan**: long videos are scanned on a 240p copy; only the chosen scenes are read at 720p (2.4 h podcast: 712 s -> 280 s on a T4).
 - **Fast repeats**: downloads are cached (TTL + size cap); analysis results are archived permanently, so repeat calls return instantly, even after the link dies.
 - **Two transports**: `stdio` for desktop MCP clients, or HTTP (Streamable HTTP MCP at `/mcp` + a REST API).
 
 ## How it works
 
 ```
-URL ──► yt-dlp (≤720p, cached) ──┬──► OpenCV scene detection ──► RapidOCR / BLIP ──┐
+URL ──► yt-dlp (≤720p, cached) ──┬──► OpenCV scene detection ──► RapidOCR + Florence-2 ┐
                                  │                                                  ├──► timeline + keyframes
                                  └──► platform subtitles ─or─ faster-whisper ───────┘
 ```
@@ -53,7 +57,7 @@ pip install -r requirements.txt
 cp .env.example .env   # optional: tune settings
 ```
 
-Models (Whisper, BLIP, OCR) download automatically on first use.
+Models (Whisper, Florence-2, OCR, YuNet face detector) download automatically on first use.
 
 ## Usage
 
@@ -114,7 +118,7 @@ curl -X POST http://localhost:8000/api/analyze \
 | `whisper_model` | from `.env` | e.g. `small`, `medium`, `turbo` |
 | `scene_threshold` | `22.0` | Frame-difference threshold for scene cuts |
 | `periodic_interval_sec` | `2.0` | Periodic sampling interval (catches gradual animations) |
-| `max_keyframes` | `8` | Images attached (grows with video length) |
+| `max_keyframes` | `6` | Large detail frames (grows with video length); contact sheets come on top |
 | `refresh` | `false` | Ignore the archive and re-analyze |
 
 Returns a JSON summary followed by labelled keyframe images. Output keys are in Indonesian:
@@ -136,8 +140,12 @@ Returns a JSON summary followed by labelled keyframe images. Output keys are in 
 |---|---|
 | `judul` / `deskripsi_sumber` / `bab` | title / description / chapters |
 | `teks_layar` | on-screen text (OCR) |
-| `deskripsi_visual` | BLIP caption (only when there's no text) |
-| `ucapan` | speech during the scene |
+| `deskripsi_visual` | Florence-2 scene description (omitted when the shot repeats) |
+| `teks_tetap_di_layar` | text on most scenes (logo, watermark), listed once in `metadata` |
+| `ucapan` | speech during the scene (short videos) |
+| `bab` | long videos: chapters with `waktu`, `mulai`, `judul` (if the platform has chapters) and `inti` (verbatim key sentences, `[hh:mm:ss] S1: ...`) |
+| `kutipan_kunci` | long videos: specific quotes across the whole video (sent last) |
+| `pembicara` | in `audio_info` (long videos): share of talk time per diarized speaker |
 | `keandalan_transkrip` | transcript reliability: `tinggi` (high), `sedang` (medium), `rendah` (low) |
 | `catatan_untuk_agent` | notes telling the agent what to trust |
 | `waktu_proses_detik` | processing time breakdown |
@@ -152,6 +160,10 @@ Returns a JSON summary followed by labelled keyframe images. Output keys are in 
 
 Use it to read chart numbers, code, or slides between the keyframes.
 
+### `get_transcript_range` / `search_transcript`
+
+For a video already analyzed: `get_transcript_range(url, start_sec, end_sec)` returns the verbatim lines of a time range (e.g. a chapter); `search_transcript(url, query, top_k=6)` returns the best-matching passages (multilingual embeddings).
+
 ## Configuration
 
 All settings are optional; see [`.env.example`](.env.example) for the full list.
@@ -161,11 +173,16 @@ All settings are optional; see [`.env.example`](.env.example) for the full list.
 | `WHISPER_MODEL` | `small` | faster-whisper model (`small`, `medium`, `large-v3`, `turbo`, ...) |
 | `WHISPER_BATCH_SIZE` | `16` (GPU) | Batched decoding; lower to `8` if VRAM is tight, `0` = sequential |
 | `USE_PLATFORM_SUBTITLES` | `1` | Use platform subtitles when available and skip Whisper |
-| `OCR_MIN_CONFIDENCE` | `0.5` | Drop OCR text below this confidence |
-| `BLIP_MODEL` | `Salesforce/blip-image-captioning-base` | Captioning model |
+| `OCR_MIN_CONFIDENCE` | `0.7` | Drop OCR text below this confidence |
+| `CAPTION_MODEL` / `CAPTION_TASK` | `florence-community/Florence-2-base` / `<DETAILED_CAPTION>` | Scene captioning |
+| `CONTACT_SHEET` / `SHEET_FRAMES` / `SHEET_THUMB_WIDTH` | `1` / `16` / `256` | Contact sheet on/off, scenes per sheet, thumbnail width |
 | `MAX_VIDEO_HEIGHT` | `720` | Download resolution cap |
 | `MAX_SCENES` / `MAX_SCENES_CAP` | `16` / `60` | Scenes for short videos / upper bound for long ones |
-| `MAX_BASE64_FRAMES` / `MAX_BASE64_FRAMES_CAP` | `8` / `16` | Attached images, same scaling |
+| `MAX_BASE64_FRAMES` / `MAX_BASE64_FRAMES_CAP` | `6` / `10` | Large detail frames, same scaling |
+| `CONDENSE` / `CONDENSE_MIN_TOKENS` / `CONDENSE_TOKENS` | `auto` / `6000` / `4000` | Chapter condensation: `auto` above the transcript size, `1` always, `0` never; token budget of the chapter text |
+| `CONDENSE_EMBED_MODEL` | `intfloat/multilingual-e5-small` | Embeddings for chapters, MMR and search |
+| `DIARIZE` / `DIARIZE_THRESHOLD` | `1` / `0.8` | Speaker labels in condensed transcripts (`microsoft/wavlm-base-plus-sv`) |
+| `SCAN_PROXY_HEIGHT` / `SCAN_PROXY_MIN_SEC` | `240` / `300` | Scan videos at least this long on a low-res copy (`0` = off) |
 | `MEDIA_CACHE_TTL_MIN` / `MEDIA_CACHE_MAX_MB` | `60` / `2048` | Download cache lifetime and size |
 | `RESULT_STORE_DIR` | `.cache/results` | Permanent analysis archive |
 | `YTDLP_COOKIES_FILE` | | Cookies file for login-gated videos |
@@ -174,7 +191,7 @@ All settings are optional; see [`.env.example`](.env.example) for the full list.
 
 ```
 main.py                  # MCP server (stdio / HTTP) + REST API
-video_pipeline.py        # scene detection, OCR, BLIP, Whisper, timeline merge
+video_pipeline.py        # scene detection, OCR, captions, image selection, Whisper, timeline merge
 media_source.py          # yt-dlp download cache, subtitles, metadata, result archive
 utils.py                 # helpers (timestamps, URL validation, image encoding)
 test_pipeline_checks.py  # fast self-checks (no downloads)

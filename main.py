@@ -26,15 +26,17 @@ load_dotenv(Path(__file__).with_name(".env"))
 try:
     from mcp.server.mcpserver import MCPServer
     from mcp.server.transport_security import TransportSecuritySettings
-except ImportError:  # Fallback untuk MCP SDK v1.x
+except ImportError:  # Fallback for MCP SDK v1.x
     from mcp.server.fastmcp import FastMCP as MCPServer
     TransportSecuritySettings = None
 import mcp.types as mcp_types
 
 from utils import get_device
 from video_pipeline import (
+    agent_view,
     analyze_video_url as run_video_pipeline,
     extract_frames_at_timestamps as run_extract_frames,
+    transcript_tool,
 )
 
 mcp = MCPServer("video-to-context-mcp")
@@ -45,15 +47,17 @@ def _build_contents(
 ) -> list[mcp_types.TextContent | mcp_types.ImageContent]:
     """JSON summary, then each image preceded by a label so the agent can map image -> timestamp."""
     contents: list[mcp_types.TextContent | mcp_types.ImageContent] = [
-        mcp_types.TextContent(type="text", text=json.dumps(summary, ensure_ascii=False, indent=2))
+        mcp_types.TextContent(type="text", text=json.dumps(summary, ensure_ascii=False))
     ]
     for f in frames:
         uri = f.get("base64", "")
         raw_b64 = uri.split(",", 1)[1] if "," in uri else uri
         if raw_b64:
-            contents.append(
-                mcp_types.TextContent(type="text", text=f"Frame {f.get('waktu', '')} (detik {f.get('detik', '')}):")
-            )
+            if f.get("jenis") == "contact_sheet":
+                label = f"Contact sheet adegan {f.get('waktu', '')} (waktu tertulis di tiap kotak):"
+            else:
+                label = f"Frame {f.get('waktu', '')} (detik {f.get('detik', '')}):"
+            contents.append(mcp_types.TextContent(type="text", text=label))
             contents.append(mcp_types.ImageContent(type="image", data=raw_b64, mimeType="image/jpeg"))
     return contents
 
@@ -69,24 +73,27 @@ async def analyze_video_url(
     max_keyframes: int | None = None,
     refresh: bool = False,
 ) -> list[mcp_types.TextContent | mcp_types.ImageContent]:
-    """Analisis video dari URL (YouTube, X, Instagram, TikTok, MP4 publik) menjadi konteks untuk agent.
+    """Analyze a video from a URL (YouTube, X, Instagram, TikTok, public MP4) into context for an agent.
 
-    Hasil: metadata sumber (judul, deskripsi, tanggal, tag, bab/chapter, tautan), lalu 'timeline'
-    berurutan waktu; tiap adegan berisi 'detik', 'teks_layar' (OCR) atau 'deskripsi_visual', dan
-    'ucapan' yang terdengar selama adegan itu. Transkrip memakai subtitle platform bila ada,
-    selain itu Whisper. Keyframe dilampirkan sebagai gambar berlabel waktu. Untuk melihat detail
-    pada detik tertentu, panggil extract_video_frames dengan nilai 'detik' (video sudah ter-cache).
+    Result: source metadata (title, description, date, tags, chapters, links), then a
+    time-ordered 'timeline'; each scene contains 'detik' (seconds), 'teks_layar' (on-screen text, OCR),
+    'deskripsi_visual' (scene description), and the 'ucapan' (speech) heard during that scene. Long videos
+    instead get 'bab' (chapters with verbatim key sentences) and 'kutipan_kunci' (key quotes); read
+    more with get_transcript_range / search_transcript. The transcript uses
+    platform subtitles when available, otherwise Whisper. Images: contact sheets showing every scene
+    (timestamp printed on each tile) plus a few large detail frames. To see detail at a specific second,
+    call extract_video_frames with the 'detik' value (the video is already cached).
 
     Args:
-        url: URL video (YouTube, X, Instagram, TikTok, atau tautan MP4 publik).
-        language: Kode bahasa ISO-639-1 opsional untuk Whisper (mis. "id", "en"), atau None untuk deteksi otomatis.
-        task: Tugas Whisper: "transcribe" (default) atau "translate" (terjemahkan ke bahasa Inggris).
-        whisper_model: Override model Whisper (mis. "small", "medium", "turbo").
-        scene_threshold: Override ambang batas perbedaan frame OpenCV (default 22.0).
-        periodic_interval_sec: Interval sampling berkala dalam detik (default 2.0) untuk menangkap animasi bertahap.
-        max_keyframes: Maksimal lampiran keyframe gambar (default 8, bertambah untuk video panjang).
-        refresh: True = abaikan arsip dan analisis ulang. Default False: hasil analisis sebelumnya
-            untuk URL + parameter yang sama dikembalikan instan dari arsip (tetap ada walau link mati).
+        url: Video URL (YouTube, X, Instagram, TikTok, or a public MP4 link).
+        language: Optional ISO-639-1 language code for Whisper (e.g. "id", "en"), or None for auto-detection.
+        task: Whisper task: "transcribe" (default) or "translate" (translate to English).
+        whisper_model: Override the Whisper model (e.g. "small", "medium", "turbo").
+        scene_threshold: Override the OpenCV frame-difference threshold (default 22.0).
+        periodic_interval_sec: Periodic sampling interval in seconds (default 2.0) to catch gradual animations.
+        max_keyframes: Maximum number of large detail frames (default 6, grows for long videos); timestamped contact sheets covering every scene are attached on top.
+        refresh: True = ignore the archive and re-analyze. Default False: a previous analysis
+            for the same URL + parameters is returned instantly from the archive (kept even if the link goes dead).
     """
     result = await asyncio.to_thread(
         run_video_pipeline,
@@ -100,15 +107,36 @@ async def analyze_video_url(
         refresh=refresh,
     )
 
-    keyframes = result.get("lampiran_gambar", [])
-    summary_payload = {
-        "metadata": result.get("metadata", {}),
-        "audio_info": result.get("audio_info", {}),
-        "timeline": result.get("timeline", []),
-        "catatan_untuk_agent": result.get("catatan_untuk_agent", []),
-        "waktu_proses_detik": result.get("waktu_proses_detik", {}),
-    }
-    return _build_contents(summary_payload, keyframes)
+    return _build_contents(agent_view(result), result.get("lampiran_gambar", []))
+
+
+@mcp.tool()
+async def get_transcript_range(url: str, start_sec: float, end_sec: float) -> str:
+    """Verbatim transcript lines ([hh:mm:ss] text) between two times of a video already analyzed with
+    analyze_video_url. Long videos only get chapter excerpts ('bab'); use this to read a chapter in full.
+
+    Args:
+        url: The same video URL given to analyze_video_url.
+        start_sec: Start time in seconds (e.g. a chapter's 'mulai').
+        end_sec: End time in seconds. Keep ranges under ~20 minutes.
+    """
+    result = await asyncio.to_thread(transcript_tool, url, start=start_sec, end=end_sec)
+    return json.dumps(result, ensure_ascii=False, indent=1)
+
+
+@mcp.tool()
+async def search_transcript(url: str, query: str, top_k: int = 6) -> str:
+    """Semantic search over the full transcript of a video already analyzed with analyze_video_url.
+    Returns the best-matching passages with timestamps (any language). Use it before concluding that
+    something was not said in a long video.
+
+    Args:
+        url: The same video URL given to analyze_video_url.
+        query: What to look for, as a question or phrase.
+        top_k: Number of passages to return (default 6).
+    """
+    result = await asyncio.to_thread(transcript_tool, url, query=query, top_k=top_k)
+    return json.dumps(result, ensure_ascii=False, indent=1)
 
 
 @mcp.tool()
@@ -117,12 +145,12 @@ async def extract_video_frames(
     timestamps: list[float],
     max_width: int = 960,
 ) -> list[mcp_types.TextContent | mcp_types.ImageContent]:
-    """Ambil frame gambar tajam (hingga 720p) pada daftar timestamp tertentu (dalam detik) dari URL video tanpa menjalankan Whisper/BLIP. Cocok untuk memeriksa angka grafik, kode, atau slide secara mendetail pada detik tertentu.
+    """Grab sharp image frames (up to 720p) at specific timestamps (in seconds) from a video URL without running Whisper or captioning. Useful for closely inspecting chart numbers, code, or slides at a given second.
 
     Args:
-        url: URL video (YouTube, X, Instagram, TikTok, atau tautan MP4 publik).
-        timestamps: Daftar waktu dalam detik (maksimal 10), misalnya [8.0, 9.5, 11.8].
-        max_width: Lebar maksimum gambar JPEG output dalam piksel (default 960).
+        url: Video URL (YouTube, X, Instagram, TikTok, or a public MP4 link).
+        timestamps: List of times in seconds (maximum 10), e.g. [8.0, 9.5, 11.8].
+        max_width: Maximum width of the output JPEG image in pixels (default 960).
     """
     result = await asyncio.to_thread(
         run_extract_frames,
@@ -142,28 +170,28 @@ async def extract_video_frames(
 
 
 class AnalyzeRequest(BaseModel):
-    """Request body untuk endpoint REST /api/analyze."""
+    """Request body for the REST endpoint /api/analyze."""
 
-    url: str = Field(..., description="URL video (YouTube, X, Instagram, TikTok, atau tautan MP4 publik)")
-    language: str | None = Field(default=None, description="Kode bahasa ISO-639-1 opsional untuk Whisper (mis. 'id', 'en')")
-    task: str = Field(default="transcribe", description="Tugas Whisper: 'transcribe' atau 'translate'")
-    whisper_model: str | None = Field(default=None, description="Override model Whisper (mis. 'small', 'medium', 'turbo')")
-    scene_threshold: float | None = Field(default=None, description="Override ambang batas perbedaan frame OpenCV")
-    periodic_interval_sec: float | None = Field(default=None, description="Interval sampling berkala dalam detik (default 2.0)")
-    max_keyframes: int | None = Field(default=None, ge=0, le=16, description="Maksimal lampiran gambar Base64")
-    refresh: bool = Field(default=False, description="True = abaikan arsip hasil dan analisis ulang")
+    url: str = Field(..., description="Video URL (YouTube, X, Instagram, TikTok, or a public MP4 link)")
+    language: str | None = Field(default=None, description="Optional ISO-639-1 language code for Whisper (e.g. 'id', 'en')")
+    task: str = Field(default="transcribe", description="Whisper task: 'transcribe' or 'translate'")
+    whisper_model: str | None = Field(default=None, description="Override the Whisper model (e.g. 'small', 'medium', 'turbo')")
+    scene_threshold: float | None = Field(default=None, description="Override the OpenCV frame-difference threshold")
+    periodic_interval_sec: float | None = Field(default=None, description="Periodic sampling interval in seconds (default 2.0)")
+    max_keyframes: int | None = Field(default=None, ge=0, le=16, description="Maximum number of attached Base64 images")
+    refresh: bool = Field(default=False, description="True = ignore the result archive and re-analyze")
 
 
 class FramesRequest(BaseModel):
-    """Request body untuk endpoint REST /api/frames."""
+    """Request body for the REST endpoint /api/frames."""
 
-    url: str = Field(..., description="URL video")
-    timestamps: list[float] = Field(..., min_length=1, max_length=10, description="Daftar timestamp dalam detik")
-    max_width: int = Field(default=960, ge=128, le=1920, description="Lebar maksimum gambar output")
+    url: str = Field(..., description="Video URL")
+    timestamps: list[float] = Field(..., min_length=1, max_length=10, description="List of timestamps in seconds")
+    max_width: int = Field(default=960, ge=128, le=1920, description="Maximum output image width")
 
 
 def create_http_app() -> FastAPI:
-    """Bangun aplikasi FastAPI lengkap dengan REST endpoints dan Streamable HTTP MCP di /mcp."""
+    """Build the FastAPI app with REST endpoints and Streamable HTTP MCP at /mcp."""
     http_kwargs: dict[str, Any] = {"streamable_http_path": "/mcp"}
     if TransportSecuritySettings is not None:
         http_kwargs["transport_security"] = TransportSecuritySettings(
@@ -183,7 +211,7 @@ def create_http_app() -> FastAPI:
 
     fastapi_app = FastAPI(
         title="Video-to-Context MCP Server",
-        description="Ekstraksi konteks visual (OpenCV + BLIP) dan transkrip audio (Whisper) via MCP & REST API.",
+        description="Visual context extraction (OpenCV + OCR + Florence-2) and audio transcription (Whisper) via MCP & REST API.",
         version="1.0.0",
         lifespan=lifespan,
     )
@@ -203,7 +231,7 @@ def create_http_app() -> FastAPI:
             "service": "video-to-context-mcp",
             "device": get_device(),
             "whisper_model": os.getenv("WHISPER_MODEL", "small"),
-            "blip_model": os.getenv("BLIP_MODEL", "Salesforce/blip-image-captioning-base"),
+            "caption_model": os.getenv("CAPTION_MODEL", "florence-community/Florence-2-base"),
         }
 
     @fastapi_app.post("/api/analyze")
@@ -223,7 +251,7 @@ def create_http_app() -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:
-            raise HTTPException(status_code=500, detail=f"Gagal memproses video: {exc}") from exc
+            raise HTTPException(status_code=500, detail=f"Failed to process video: {exc}") from exc
 
     @fastapi_app.post("/api/frames")
     async def api_frames(payload: FramesRequest) -> dict[str, Any]:
@@ -237,9 +265,9 @@ def create_http_app() -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:
-            raise HTTPException(status_code=500, detail=f"Gagal mengekstrak frame: {exc}") from exc
+            raise HTTPException(status_code=500, detail=f"Failed to extract frames: {exc}") from exc
 
-    # Mount terakhir agar route FastAPI (/health, /api/analyze, /docs) tetap diprioritaskan.
+    # Mount last so FastAPI routes (/health, /api/analyze, /docs) keep priority.
     fastapi_app.mount("/", mcp_app)
     return fastapi_app
 
@@ -248,13 +276,13 @@ app = create_http_app()
 
 
 def main() -> None:
-    """Entrypoint CLI untuk menjalankan MCP server dalam mode stdio atau HTTP."""
+    """CLI entrypoint to run the MCP server in stdio or HTTP mode."""
     parser = argparse.ArgumentParser(description="Video-to-Context MCP Server")
     parser.add_argument(
         "--mode",
         choices=["stdio", "http"],
         default="stdio",
-        help="Transport mode: 'stdio' (Claude Desktop) atau 'http' (FastAPI + Streamable HTTP).",
+        help="Transport mode: 'stdio' (Claude Desktop) or 'http' (FastAPI + Streamable HTTP).",
     )
     parser.add_argument("--host", default=os.getenv("SERVER_HOST", "0.0.0.0"))
     parser.add_argument("--port", type=int, default=int(os.getenv("SERVER_PORT", "8000")))

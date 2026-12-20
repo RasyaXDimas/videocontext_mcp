@@ -75,4 +75,39 @@ talk = [S("Yeah."), S("Okay."), S("Yeah."), S("Okay."), S("We bet on scaling dee
 assert not vp._looks_like_repetition_hallucination(talk)
 loop = [S("thanks for watching the video")] * 4 + [S("real speech here now")]
 assert vp._looks_like_repetition_hallucination(loop)
+
+# OCR text recurring on most scenes (logo/watermark) is dropped once; repeated words collapse
+cleaned, rec = vp._strip_recurring_text(["FCB | Hello", "FCB", "fcb | beko beko beko", "FCB | World", "Title"])
+assert rec == ["FCB"] and cleaned == ["Hello", "", "beko", "World", "Title"], (cleaned, rec)
+assert vp._strip_recurring_text(["FCB", "FCB"])[1] == []  # too few scenes to call anything recurring
+# detail frames: never blank, prefer faces/text/sharpness, spread in time
+sc = lambda ts, blank=False, sharp=100.0, faces=0.0, text=0.0: {"ts": ts, "blank": blank, "sharp": sharp, "faces": faces, "text_chars": text}
+scenes = [sc(0, blank=True), sc(10, faces=0.05), sc(11, faces=0.05), sc(50, text=40), sc(90, sharp=10), sc(100, blank=True)]
+assert vp._pick_detail_frames(scenes, 2, 100) == [1, 3]
+# contact sheet: blank scenes skipped, one sheet per 16 tiles, labelled with the time range
+import numpy as np
+fr = lambda: np.full((360, 640, 3), 128, np.uint8)
+sheets = vp._contact_sheets([{**sc(t, blank=(t == 0)), "frame": fr()} for t in range(0, 20)], cols=4, per_sheet=16, thumb_w=128, quality=70)
+assert [s["waktu"] for s in sheets] == ["00:01-00:10", "00:11-00:19"] and sheets[0]["jenis"] == "contact_sheet"
+
+# captions: Florence boilerplate trimmed; near-identical OCR words in a line collapse
+assert vp._tidy_caption("The image shows a man on a field. The background is slightly blurred, giving it depth.") == "A man on a field."
+assert vp._strip_recurring_text(["NIKE.COM/FCB NIKE.COU/FCB NIKE.COM/FC8 beko"])[0] == ["NIKE.COM/FCB beko"]
+assert vp._similar("A man in front of an elephant in a zoo", "a man standing in front of an elephant in a zoo", 0.6)
+
+# condense: sentence merge, MMR diversity, TextTiling boundary, budget; fake embedder (no model)
+import numpy as np
+import condense as cd
+segs = [{"start": 0, "end": 1, "text": "Hello there,"}, {"start": 1, "end": 2, "text": "my friend."}, {"start": 9, "end": 10, "text": "New idea"}]
+assert [u["text"] for u in cd.sentences(segs)] == ["Hello there, my friend.", "New idea"]
+e = np.array([[1, 0], [0.99, 0.14], [0, 1]], dtype=float)
+assert cd.mmr(e, np.array([1.0, 0.99, 0.5]), 2, lam=0.5) == [0, 2]  # skips the near-duplicate
+topic = lambda t: np.array([1.0, 0, 0]) if "gpu" in t else np.array([0, 1.0, 0])
+cd.embed = lambda texts, query=False, batch=64: np.array([topic(t) + 0.01 * (i % 3) for i, t in enumerate(texts)])
+long = [{"start": i * 30.0, "end": i * 30.0 + 29, "text": (f"gpu fact number {i}." if i < 40 else f"chip talk point {i} here.")} for i in range(80)]
+assert cd.segment_chapters(cd.embed([s["text"] for s in long]), [s["start"] for s in long], 2400) == [0, 40]
+out = cd.condense(long, 2400, budget_tokens=400)
+assert [b["mulai"] for b in out["bab"]] == [0.0, 1200.0] and sum(len(x) for b in out["bab"] for x in b["inti"]) / 4 < 450
+yt = cd.condense(long, 2400, platform_chapters=[{"detik": 0, "judul": "A"}, {"detik": 600, "judul": "B"}], budget_tokens=400)
+assert [b.get("judul") for b in yt["bab"]] == ["A", "B"]
 print("checks ok")

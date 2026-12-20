@@ -1,0 +1,9 @@
+[
+  {"name": "short",   "url": "https://www.youtube.com/watch?v=jNQXAC9IVRw", "case": "19 s, very short",                 "ref_lang": "en"},
+  {"name": "messi",   "url": "https://www.youtube.com/watch?v=vzy-34XaV50", "case": "visual-only, famous person",       "ref_lang": null},
+  {"name": "music",   "url": "https://www.youtube.com/watch?v=J55nQdll1ak", "case": "static image, no speech",          "ref_lang": null, "expect_no_speech": true},
+  {"name": "anim",    "url": "https://www.youtube.com/watch?v=aircAruvnKk", "case": "animation + on-screen text",       "ref_lang": "en"},
+  {"name": "id",      "url": "https://www.youtube.com/watch?v=LBgWsBkjsXQ", "case": "Indonesian talk",                  "ref_lang": "id"},
+  {"name": "slides",  "url": "https://www.youtube.com/watch?v=zjkBMFhNj_g", "case": "1 h static slides",                "ref_lang": null},
+  {"name": "podcast", "url": "https://www.youtube.com/watch?v=vif8NQcjVf0", "case": "2.4 h podcast",                    "ref_lang": "en"}
+]

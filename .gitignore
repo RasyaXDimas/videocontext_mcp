@@ -28,3 +28,7 @@ cookies*.txt
 last_video_context.json
 .DS_Store
 Thumbs.db
+
+# Eval outputs and downloaded test videos
+eval/out/
+eval/media/

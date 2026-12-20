@@ -35,10 +35,10 @@ def validate_video_url(url: str) -> str:
     """Validate that url is an HTTP/HTTPS URL with a non-empty network host."""
     cleaned = (url or "").strip()
     if not cleaned:
-        raise ValueError("URL video tidak boleh kosong.")
+        raise ValueError("Video URL must not be empty.")
     parsed = urlparse(cleaned)
     if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
-        raise ValueError(f"URL video tidak valid (harus http/https): {url!r}")
+        raise ValueError(f"Invalid video URL (must be http/https): {url!r}")
     return cleaned
 
 
@@ -49,7 +49,7 @@ def frame_to_compressed_base64(
 ) -> str:
     """Convert an OpenCV BGR frame into a compressed JPEG Base64 data URI."""
     if frame_bgr is None or frame_bgr.size == 0:
-        raise ValueError("Frame gambar kosong dan tidak dapat dikonversi ke Base64.")
+        raise ValueError("Image frame is empty and cannot be converted to Base64.")
 
     rgb_frame = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
     image = Image.fromarray(rgb_frame)

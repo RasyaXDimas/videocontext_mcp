@@ -135,6 +135,40 @@ def _prune_info(info: dict[str, Any]) -> dict[str, Any]:
     return slim
 
 
+def _download(url: str, fmt: str, outtmpl: Path) -> dict[str, Any]:
+    opts: dict[str, Any] = {
+        "format": fmt,
+        "outtmpl": str(outtmpl),
+        "merge_output_format": "mp4",
+        "overwrites": True,
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "noprogress": True,
+    }
+    cookies = (os.getenv("YTDLP_COOKIES_FILE") or "").strip()
+    if cookies and os.path.exists(cookies):
+        opts["cookiefile"] = cookies
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        return ydl.extract_info(url, download=True) or {}
+
+
+def get_scan_proxy(url: str, height: int = 240) -> str | None:
+    """Low-res, video-only copy for scene scanning (decoding 720p is the slowest step of a long
+    video; a 240p stream decodes ~9x faster). None when the platform has no such stream."""
+    entry = _cache_root() / hashlib.sha1(url.encode("utf-8")).hexdigest()[:16]
+    with _lock_for(entry.name):
+        entry.mkdir(exist_ok=True)
+        found = [p for p in entry.glob(f"proxy_{height}.*") if p.stat().st_size > 0]
+        if not found:
+            try:
+                _download(url, f"bestvideo[height<={height}][vcodec^=av01]/bestvideo[height<={height}]", entry / f"proxy_{height}.%(ext)s")
+            except Exception:
+                return None
+            found = [p for p in entry.glob(f"proxy_{height}.*") if p.stat().st_size > 0 and p.suffix != ".part"]
+        return str(found[0]) if found else None
+
+
 def get_media(url: str, min_height: int) -> tuple[str, dict[str, Any]]:
     """Return (video_path, slim_info), downloading only if no cached copy is tall enough.
 
@@ -151,28 +185,16 @@ def get_media(url: str, min_height: int) -> tuple[str, dict[str, Any]]:
             os.utime(entry)  # keep alive while in use
             return str(cached), {**json.loads(info_path.read_text(encoding="utf-8")), "_dari_cache": True}
 
-        opts: dict[str, Any] = {
-            "format": (
-                f"bestvideo[height<={min_height}][ext=mp4]+bestaudio[ext=m4a]/"
-                f"bestvideo[height<={min_height}]+bestaudio/best[height<={min_height}]/best"
-            ),
-            "outtmpl": str(entry / f"video_{min_height}.%(ext)s"),
-            "merge_output_format": "mp4",
-            "overwrites": True,
-            "noplaylist": True,
-            "quiet": True,
-            "no_warnings": True,
-            "noprogress": True,
-        }
-        cookies = (os.getenv("YTDLP_COOKIES_FILE") or "").strip()
-        if cookies and os.path.exists(cookies):
-            opts["cookiefile"] = cookies
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=True) or {}
+        info = _download(
+            url,
+            f"bestvideo[height<={min_height}][ext=mp4]+bestaudio[ext=m4a]/"
+            f"bestvideo[height<={min_height}]+bestaudio/best[height<={min_height}]/best",
+            entry / f"video_{min_height}.%(ext)s",
+        )
 
         video = _cached_video(entry, min_height)
         if video is None:
-            raise RuntimeError(f"yt-dlp gagal mengunduh fail video dari URL: {url}")
+            raise RuntimeError(f"yt-dlp failed to download the video file from URL: {url}")
         slim = _prune_info(info)
         info_path.write_text(json.dumps(slim, ensure_ascii=False), encoding="utf-8")
         return str(video), {**slim, "_dari_cache": False}

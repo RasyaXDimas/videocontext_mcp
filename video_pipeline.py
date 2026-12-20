@@ -1,8 +1,9 @@
-"""Video ingestion, OpenCV scene detection, BLIP captioning, and Whisper transcription pipeline."""
+"""Video ingestion, OpenCV scene detection, OCR + Florence-2 captioning, and Whisper transcription pipeline."""
 
 from __future__ import annotations
 
 import bisect
+import difflib
 import math
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -17,9 +18,8 @@ import numpy as np
 import torch
 from dotenv import load_dotenv
 from PIL import Image
-from transformers import BlipForConditionalGeneration, BlipProcessor
 
-from media_source import fetch_subtitles, get_media, load_result, save_result, source_metadata
+from media_source import fetch_subtitles, get_media, get_scan_proxy, load_result, save_result, source_metadata
 from utils import (
     clean_text,
     format_timestamp,
@@ -56,13 +56,11 @@ def _env_float(key: str, default: float) -> float:
 
 
 class ModelCache:
-    """Thread-safe lazy cache for BLIP and Whisper models."""
+    """Thread-safe lazy cache for the caption, OCR and Whisper models."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._blip_key: tuple[str, str] | None = None
-        self._blip_processor: BlipProcessor | None = None
-        self._blip_model: BlipForConditionalGeneration | None = None
+        self._captioner: tuple[Any, Any, str] | None = None
         self._whisper_models: dict[tuple[str, str], Any] = {}
         self._ocr_reader: Any = None
 
@@ -95,26 +93,18 @@ class ModelCache:
                 self._ocr_reader = RapidOCR(params=params)
             return self._ocr_reader
 
-    def get_blip(
-        self, model_id: str | None = None
-    ) -> tuple[BlipProcessor, BlipForConditionalGeneration, str]:
-        """Load and cache the BLIP processor and captioning model."""
-        chosen_id = model_id or _env_str("BLIP_MODEL", "Salesforce/blip-image-captioning-base")
+    def get_captioner(self) -> tuple[Any, Any, str]:
+        """Load and cache Florence-2 (processor, model, device) for scene captions."""
         device = get_device()
         with self._lock:
-            if self._blip_key != (chosen_id, device) or self._blip_model is None:
-                processor = BlipProcessor.from_pretrained(chosen_id)
-                load_kwargs: dict[str, Any] = {}
-                if device == "cuda":
-                    load_kwargs["dtype"] = torch.float16
-                model = BlipForConditionalGeneration.from_pretrained(chosen_id, **load_kwargs)
-                model = model.to(device)
-                model.eval()
-                self._blip_processor = processor
-                self._blip_model = model
-                self._blip_key = (chosen_id, device)
-            assert self._blip_processor is not None and self._blip_model is not None
-            return self._blip_processor, self._blip_model, device
+            if self._captioner is None:
+                from transformers import AutoProcessor, Florence2ForConditionalGeneration
+
+                model_id = _env_str("CAPTION_MODEL", "florence-community/Florence-2-base")
+                dtype = torch.float16 if device == "cuda" else torch.float32
+                model = Florence2ForConditionalGeneration.from_pretrained(model_id, dtype=dtype).to(device).eval()
+                self._captioner = (AutoProcessor.from_pretrained(model_id), model, device)
+            return self._captioner
 
     def get_whisper(self, model_name: str | None = None) -> Any:
         """Load and cache a faster-whisper (CTranslate2) model: ~2-4x faster than openai-whisper."""
@@ -143,35 +133,179 @@ def _tick(t: dict[str, Any], key: str, start: float) -> None:
 _SAME_TEXT = "(sama dengan adegan sebelumnya)"
 
 
-def preload_models(
-    blip_model_id: str | None = None,
-    whisper_model_name: str | None = None,
-) -> dict[str, str]:
-    """Warm up BLIP and Whisper models in memory."""
-    device = get_device()
-    chosen_blip = blip_model_id or _env_str("BLIP_MODEL", "Salesforce/blip-image-captioning-base")
+def preload_models(whisper_model_name: str | None = None) -> dict[str, str]:
+    """Warm up the caption, OCR and Whisper models in memory."""
     chosen_whisper = whisper_model_name or _env_str("WHISPER_MODEL", "base")
-    _MODEL_CACHE.get_blip(chosen_blip)
+    _MODEL_CACHE.get_captioner()
     _MODEL_CACHE.get_whisper(chosen_whisper)
     _MODEL_CACHE.get_ocr()
     return {
-        "device": device,
-        "blip_model": chosen_blip,
+        "device": get_device(),
+        "caption_model": _env_str("CAPTION_MODEL", "florence-community/Florence-2-base"),
         "whisper_model": chosen_whisper,
     }
 
 
-def _caption_frame(frame_bgr: np.ndarray, blip_model_id: str | None = None) -> str:
-    """Generate a concise English visual caption for a BGR frame using BLIP."""
-    processor, model, device = _MODEL_CACHE.get_blip(blip_model_id)
-    rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-    pil_image = Image.fromarray(rgb)
-    inputs = processor(images=pil_image, return_tensors="pt")
-    inputs = {k: v.to(device) for k, v in inputs.items()}
-    with torch.inference_mode():
-        output_ids = model.generate(**inputs, max_new_tokens=50)
-    caption = processor.decode(output_ids[0], skip_special_tokens=True)
-    return clean_text(caption)
+def _caption_frames(frames_bgr: list[np.ndarray], batch: int = 8) -> list[str]:
+    """English captions for BGR frames with Florence-2 (CAPTION_TASK, default <DETAILED_CAPTION>)."""
+    processor, model, device = _MODEL_CACHE.get_captioner()
+    task = _env_str("CAPTION_TASK", "<DETAILED_CAPTION>")
+    captions: list[str] = []
+    for i in range(0, len(frames_bgr), batch):
+        images = [Image.fromarray(cv2.cvtColor(f, cv2.COLOR_BGR2RGB)) for f in frames_bgr[i : i + batch]]
+        inputs = processor(text=[task] * len(images), images=images, return_tensors="pt").to(device, model.dtype)
+        with torch.inference_mode():
+            ids = model.generate(**inputs, max_new_tokens=128, num_beams=3)
+        for raw, image in zip(processor.batch_decode(ids, skip_special_tokens=False), images):
+            raw = raw.replace("<pad>", "")  # batch padding leaks into the decoded text
+            parsed = processor.post_process_generation(raw, task=task, image_size=image.size)
+            captions.append(_tidy_caption(parsed.get(task, "")))
+    return captions
+
+
+def _tidy_caption(text: str) -> str:
+    """Drop Florence boilerplate that costs tokens and says nothing ("The image shows",
+    sentences about blur/background mood)."""
+    text = re.sub(r"^\s*(The image (shows|is|depicts)|This image (shows|is))\s+", "", clean_text(text), flags=re.I)
+    sentences = [x for x in re.split(r"(?<=[.!?])\s+", text) if x and not re.search(r"\bblur", x, re.I)]
+    text = " ".join(sentences)
+    return text[:1].upper() + text[1:]
+
+
+def _similar(a: str, b: str, threshold: float) -> bool:
+    """Word-set overlap (Jaccard) between two captions."""
+    wa, wb = set(re.findall(r"\w+", a.lower())), set(re.findall(r"\w+", b.lower()))
+    return bool(wa and wb) and len(wa & wb) / len(wa | wb) >= threshold
+
+
+def _strip_recurring_text(texts: list[str], min_share: float = 0.5, min_scenes: int = 4) -> tuple[list[str], list[str]]:
+    """Remove OCR lines that recur on most scenes (logos, watermarks, slide footers) and collapse
+    words repeated in a row ("beko beko beko"). Returns (cleaned texts, recurring lines)."""
+
+    def key(line: str) -> str:
+        return re.sub(r"[\W_]+", "", line.lower())
+
+    split = [[ln for ln in t.split(" | ") if ln] if t else [] for t in texts]
+    recurring: dict[str, str] = {}
+    if len(texts) >= min_scenes:
+        counts: dict[str, int] = {}
+        for lines in split:
+            for k in {key(ln) for ln in lines if key(ln)}:
+                counts[k] = counts.get(k, 0) + 1
+        recurring = {k: "" for k, c in counts.items() if c >= min_share * len(texts)}
+    cleaned = []
+    for lines in split:
+        kept = []
+        for ln in lines:
+            if key(ln) in recurring:
+                recurring[key(ln)] = recurring[key(ln)] or ln
+                continue
+            words: list[str] = []
+            for w in ln.split():  # "NIKE.COM/FCB NIKE.COU/FCB NIKE.COM/FC8" -> first only
+                if not any(difflib.SequenceMatcher(None, w.lower(), k.lower()).ratio() >= 0.75 for k in words):
+                    words.append(w)
+            kept.append(" ".join(words))
+        cleaned.append(" | ".join(kept))
+    return cleaned, [v for v in recurring.values() if v]
+
+
+_YUNET_URL = "https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx"
+_YUNET_SHA256 = "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4"
+_FACES: Any = None
+
+
+def _face_detector() -> Any:
+    """OpenCV YuNet face detector (232 KB, downloaded once, checksum-pinned); False if unavailable."""
+    global _FACES
+    if _FACES is None:
+        try:
+            path = Path(__file__).with_name(".cache") / "face_detection_yunet_2023mar.onnx"
+            if not path.exists():
+                import hashlib
+                import urllib.request
+
+                data = urllib.request.urlopen(_YUNET_URL, timeout=30).read()
+                if hashlib.sha256(data).hexdigest() != _YUNET_SHA256:
+                    raise RuntimeError("YuNet checksum mismatch")
+                path.parent.mkdir(exist_ok=True)
+                path.write_bytes(data)
+            _FACES = cv2.FaceDetectorYN.create(str(path), "", (640, 360), 0.7)
+        except Exception:
+            _FACES = False  # face scoring is a nice-to-have; never fail the analysis over it
+    return _FACES
+
+
+def _frame_quality(frame_bgr: np.ndarray) -> tuple[bool, float, float]:
+    """(is_blank, sharpness, face_area_share) used to choose which frames the agent sees large."""
+    small = cv2.resize(frame_bgr, (640, 360), interpolation=cv2.INTER_AREA)
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    if float(gray.std()) < 12:  # black / flat fade frame
+        return True, 0.0, 0.0
+    sharp = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    detector = _face_detector()
+    faces = detector.detect(small)[1] if detector else None
+    area = float(sum(f[2] * f[3] for f in faces)) if faces is not None else 0.0
+    return False, sharp, area / (640 * 360)
+
+
+def _pick_detail_frames(scenes: list[dict[str, Any]], limit: int, duration: float) -> list[int]:
+    """Indices of up to `limit` non-blank scenes to attach large: favours faces/people close-ups,
+    readable (cleaned) text and sharpness; skips frames close in time (< duration / (2*limit))
+    or that look like one already chosen (the contact sheet already covers everything)."""
+    usable = [i for i, s in enumerate(scenes) if not s["blank"]]
+    if not usable or limit <= 0:
+        return []
+    max_sharp = max(scenes[i]["sharp"] for i in usable) or 1.0
+    score = {
+        i: min(1.0, scenes[i]["faces"] * 100) * 2.0  # 1% of the frame = a clear close-up
+        + min(1.0, scenes[i].get("text_chars", 0) / 60) * 0.75
+        + (scenes[i]["sharp"] / max_sharp) * 0.5
+        for i in usable
+    }
+    gap = duration / (2 * limit) if duration > 0 else 0
+    chosen: list[int] = []
+    for i in sorted(usable, key=lambda j: -score[j]):
+        if all(
+            abs(scenes[i]["ts"] - scenes[j]["ts"]) >= gap
+            and ("gray" not in scenes[i] or float(np.mean(cv2.absdiff(scenes[i]["gray"], scenes[j]["gray"]))) >= 10)
+            for j in chosen
+        ):
+            chosen.append(i)
+        if len(chosen) >= limit:
+            break
+    return sorted(chosen)
+
+
+def _contact_sheets(scenes: list[dict[str, Any]], cols: int, per_sheet: int, thumb_w: int, quality: int) -> list[dict[str, Any]]:
+    """Chronological grids of every non-blank scene, each thumbnail stamped with its time."""
+    tiles = [s for s in scenes if not s["blank"]]
+    if not tiles:
+        return []
+    size = math.ceil(len(tiles) / math.ceil(len(tiles) / per_sheet))  # balanced: 18 -> 9 + 9, not 16 + 2
+    sheets = []
+    for i in range(0, len(tiles), size):
+        chunk = tiles[i : i + size]
+        h0, w0 = chunk[0]["frame"].shape[:2]
+        th = max(1, round(thumb_w * h0 / w0))
+        rows = math.ceil(len(chunk) / cols)
+        sheet = np.zeros((rows * th, min(cols, len(chunk)) * thumb_w, 3), np.uint8)
+        for k, s in enumerate(chunk):
+            thumb = cv2.resize(s["frame"], (thumb_w, th), interpolation=cv2.INTER_AREA)
+            label = format_timestamp(s["ts"])
+            (tw, tht), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
+            cv2.rectangle(thumb, (0, 0), (tw + 6, tht + 8), (0, 0, 0), -1)
+            cv2.putText(thumb, label, (3, tht + 3), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1, cv2.LINE_AA)
+            r, c = divmod(k, cols)
+            sheet[r * th : (r + 1) * th, c * thumb_w : (c + 1) * thumb_w] = thumb
+        sheets.append(
+            {
+                "jenis": "contact_sheet",
+                "waktu": f"{format_timestamp(chunk[0]['ts'])}-{format_timestamp(chunk[-1]['ts'])}",
+                "detik": round(chunk[0]["ts"], 1),
+                "base64": frame_to_compressed_base64(sheet, max_width=0, quality=quality),
+            }
+        )
+    return sheets
 
 
 def _ocr_frame(frame_bgr: np.ndarray) -> str:
@@ -179,7 +313,7 @@ def _ocr_frame(frame_bgr: np.ndarray) -> str:
     out = _MODEL_CACHE.get_ocr()(frame_bgr)
     if out.boxes is None or not out.txts:
         return ""
-    min_conf = _env_float("OCR_MIN_CONFIDENCE", 0.5)
+    min_conf = _env_float("OCR_MIN_CONFIDENCE", 0.7)
     boxes = []
     for bbox, text, conf in zip(out.boxes, out.txts, out.scores):
         text = clean_text(text)
@@ -258,9 +392,12 @@ def extract_visual_context(
     max_base64_frames: int | None = None,
     max_width: int | None = None,
     jpeg_quality: int | None = None,
-    blip_model_id: str | None = None,
+    proxy_path: str | None = None,
 ) -> dict[str, Any]:
-    """Detect keyframes via scene cuts + periodic sampling + final frame + text density, then caption & compress."""
+    """Detect keyframes via scene cuts + periodic sampling + final frame + text density, then caption & compress.
+
+    With proxy_path (a low-res copy of the same video) the scan runs on the proxy and only the
+    chosen scenes are read back from video_path at full resolution for OCR, captions and images."""
     diff_threshold = threshold if threshold is not None else _env_float("SCENE_DIFF_THRESHOLD", 22.0)
     interval_sec = (
         sample_interval_sec if sample_interval_sec is not None else _env_float("SAMPLE_INTERVAL_SEC", 0.5)
@@ -272,15 +409,15 @@ def extract_visual_context(
     )
     min_gap_sec = min_scene_gap_sec if min_scene_gap_sec is not None else _env_float("MIN_SCENE_GAP_SEC", 2.0)
     scene_limit = max_scenes if max_scenes is not None else _env_int("MAX_SCENES", 16)
-    b64_limit = max_base64_frames if max_base64_frames is not None else _env_int("MAX_BASE64_FRAMES", 8)
+    b64_limit = max_base64_frames if max_base64_frames is not None else _env_int("MAX_BASE64_FRAMES", 6)
     img_width = max_width if max_width is not None else _env_int("BASE64_MAX_WIDTH", 768)
     img_quality = jpeg_quality if jpeg_quality is not None else _env_int("BASE64_JPEG_QUALITY", 75)
 
-    waktu: dict[str, Any] = {}
+    timings: dict[str, Any] = {}
     t_scan = time.perf_counter()
-    cap = cv2.VideoCapture(video_path)
+    cap = cv2.VideoCapture(proxy_path or video_path)
     if not cap.isOpened():
-        raise RuntimeError(f"OpenCV tidak dapat membuka video: {video_path}")
+        raise RuntimeError(f"OpenCV could not open the video: {proxy_path or video_path}")
 
     # (timestamp_sec, diff_score, text_score, frame_bgr, small_gray, is_opening)
     candidates: list[tuple[float, float, float, np.ndarray, np.ndarray, bool]] = []
@@ -300,7 +437,7 @@ def extract_visual_context(
             )
         if max_base64_frames is None:
             b64_limit = _scaled_limit(
-                duration_estimate, b64_limit, _env_int("MAX_BASE64_FRAMES_CAP", 16), _env_float("IMAGE_EVERY_SEC", 60.0)
+                duration_estimate, b64_limit, _env_int("MAX_BASE64_FRAMES_CAP", 10), _env_float("IMAGE_EVERY_SEC", 60.0)
             )
         effective_periodic = base_periodic
         if periodic_interval_sec is None and base_periodic > 0 and duration_estimate > 60.0:
@@ -391,59 +528,84 @@ def extract_visual_context(
         deduped.append(cand)
 
     kept_scenes = _select_priority_candidates(deduped, scene_limit) if scene_limit > 0 else deduped
-    _tick(waktu, "scan_frame", t_scan)
-    waktu["kandidat_frame"] = len(candidates)
+    if proxy_path:
+        full = cv2.VideoCapture(video_path)
+        try:
+            sharp_scenes = []
+            for ts, diff, text_score, frame_bgr, gray, opening in kept_scenes:
+                full.set(cv2.CAP_PROP_POS_MSEC, ts * 1000.0)
+                ok, hi = full.read()
+                sharp_scenes.append((ts, diff, text_score, hi if ok and hi is not None else frame_bgr, gray, opening))
+            kept_scenes = sharp_scenes
+        finally:
+            full.release()
+        timings["scan_pakai_proxy"] = True
+    _tick(timings, "scan_frame", t_scan)
+    timings["kandidat_frame"] = len(candidates)
 
-    selected_for_b64 = _select_priority_candidates(kept_scenes, b64_limit)
-    attached_ts = {item[0] for item in selected_for_b64}
+    scenes = []
+    for ts, _diff, text_score, frame_bgr, gray, _opening in kept_scenes:
+        blank, sharp, faces = _frame_quality(frame_bgr)
+        scenes.append({"ts": ts, "frame": frame_bgr, "gray": gray, "text_score": text_score, "blank": blank, "sharp": sharp, "faces": faces})
 
-    kronologi_visual: list[dict[str, Any]] = []
+    # OCR every scene first so text recurring on most of them (logo, ad boards, footer) is dropped once.
+    t0 = time.perf_counter()
+    ocr_texts, recurring_text = _strip_recurring_text([_ocr_frame(s["frame"]) for s in scenes])
+    _tick(timings, "ocr", t0)
+    timings["jumlah_ocr"] = len(scenes)
+    for s, text in zip(scenes, ocr_texts):
+        s["text_chars"] = len(text)
+
+    # Caption every non-blank scene, text or not: on-screen text alone says nothing about what happens.
+    t0 = time.perf_counter()
+    to_caption = [i for i, s in enumerate(scenes) if not s["blank"]]
+    captions = dict(zip(to_caption, _caption_frames([scenes[i]["frame"] for i in to_caption])))
+    _tick(timings, "caption", t0)
+    timings["jumlah_caption"] = len(to_caption)
+
+    detail = set(_pick_detail_frames(scenes, b64_limit, duration_sec))
+    visual_timeline: list[dict[str, Any]] = []
     prev_text = ""
-    for ts, _diff_score, text_score, frame_bgr, _gray, _is_opening in kept_scenes:
-        scene: dict[str, Any] = {
-            "waktu": format_timestamp(ts),
-            "detik": round(ts, 1),
-            "gambar_terlampir": ts in attached_ts,
-        }
-        t0 = time.perf_counter()
-        screen_text = _ocr_frame(frame_bgr)
-        _tick(waktu, "ocr", t0)
-        waktu["jumlah_ocr"] = waktu.get("jumlah_ocr", 0) + 1
-        if screen_text and kronologi_visual and screen_text == prev_text:
-            scene["teks_layar"] = _SAME_TEXT  # saves tokens on static slides
-        elif screen_text:
-            scene["teks_layar"] = screen_text
-        else:
-            # BLIP is unreliable on slides/charts; only use it when there is no readable text.
-            t0 = time.perf_counter()
-            scene["deskripsi_visual"] = _caption_frame(frame_bgr, blip_model_id=blip_model_id) or "Adegan video."
-            _tick(waktu, "caption_blip", t0)
-            waktu["jumlah_blip"] = waktu.get("jumlah_blip", 0) + 1
-        scene["skor_teks"] = round(text_score, 1)
-        kronologi_visual.append(scene)
-        prev_text = screen_text
+    seen_captions: list[str] = []
+    for i, s in enumerate(scenes):
+        scene: dict[str, Any] = {"waktu": format_timestamp(s["ts"]), "detik": round(s["ts"], 1), "gambar_terlampir": i in detail}
+        text = ocr_texts[i]
+        if text:
+            scene["teks_layar"] = _SAME_TEXT if visual_timeline and text == prev_text else text  # static slides
+        caption = captions.get(i, "") or ("Layar kosong/gelap." if s["blank"] else "")
+        if caption and not any(_similar(caption, c, 0.6) for c in seen_captions):  # shot seen before (talk show cuts back and forth)
+            scene["deskripsi_visual"] = caption
+            seen_captions.append(caption)
+        scene["skor_teks"] = round(s["text_score"], 1)
+        visual_timeline.append(scene)
+        prev_text = text
 
     t0 = time.perf_counter()
-    lampiran_gambar: list[dict[str, Any]] = []
-    for ts, _diff_score, _text_score, frame_bgr, _gray, _is_opening in selected_for_b64:
-        lampiran_gambar.append(
+    attached_images: list[dict[str, Any]] = []
+    if _env_int("CONTACT_SHEET", 1):
+        attached_images += _contact_sheets(
+            scenes,
+            cols=_env_int("SHEET_COLS", 4),
+            per_sheet=_env_int("SHEET_FRAMES", 16),
+            thumb_w=_env_int("SHEET_THUMB_WIDTH", 256),
+            quality=img_quality,
+        )
+    for i in sorted(detail):
+        attached_images.append(
             {
-                "waktu": format_timestamp(ts),
-                "detik": round(ts, 1),
-                "base64": frame_to_compressed_base64(
-                    frame_bgr,
-                    max_width=img_width,
-                    quality=img_quality,
-                ),
+                "jenis": "frame",
+                "waktu": format_timestamp(scenes[i]["ts"]),
+                "detik": round(scenes[i]["ts"], 1),
+                "base64": frame_to_compressed_base64(scenes[i]["frame"], max_width=img_width, quality=img_quality),
             }
         )
-
-    _tick(waktu, "kompres_gambar", t0)
+    _tick(timings, "kompres_gambar", t0)
     return {
         "durasi_detik": duration_sec,
-        "kronologi_visual": kronologi_visual,
-        "lampiran_gambar": lampiran_gambar,
-        "waktu": waktu,
+        "kronologi_visual": visual_timeline,
+        "lampiran_gambar": attached_images,
+        "teks_berulang": recurring_text,
+        "waktu": timings,
     }
 
 
@@ -495,15 +657,15 @@ def transcribe_audio_detailed(
     chosen_task = "translate" if task == "translate" else "transcribe"
     use_vad = _env_int("WHISPER_VAD", 1) == 1  # skips music/noise: faster, fewer hallucinations
 
-    waktu: dict[str, Any] = {}
+    timings: dict[str, Any] = {}
     t0 = time.perf_counter()
     try:
         audio = _decode_audio_cached(audio_path)  # works on video files too (PyAV)
     except Exception:  # no audio stream / undecodable
         audio = None
-    _tick(waktu, "decode_audio", t0)
+    _tick(timings, "decode_audio", t0)
     if audio is None or audio.size == 0:
-        return {"text": "", "segments": [], "language": None, "accepted_segments": 0, "filtered_segments": 0, "status": "empty", "waktu": waktu}
+        return {"text": "", "segments": [], "language": None, "accepted_segments": 0, "filtered_segments": 0, "status": "empty", "waktu": timings}
 
     def run(lang: str | None) -> dict[str, Any]:
         t_run = time.perf_counter()
@@ -536,25 +698,26 @@ def transcribe_audio_detailed(
             }
             for sg in segs
         ]
-        _tick(waktu, "transkripsi", t_run)
+        _tick(timings, "transkripsi", t_run)
         return {"segments": segments, "language": info.language, "text": " ".join(x["text"] for x in segments)}
 
-    low_confidence = False
+    low_confidence = audio_unsure = False
     if chosen_lang:
         result = run(chosen_lang)
         lang_method, lang_prob = "manual", None
     else:
         t0 = time.perf_counter()
         audio_probs = _detect_language(model, audio, use_vad)
-        _tick(waktu, "deteksi_bahasa", t0)
+        _tick(timings, "deteksi_bahasa", t0)
         top_lang, lang_prob = max(audio_probs.items(), key=lambda kv: kv[1])
         confident = lang_prob >= _env_float("WHISPER_LANG_CONFIDENCE", 0.8)
+        audio_unsure = not confident
         t0 = time.perf_counter()
         text_cands = [] if confident else _text_language_candidates(
             context_text() if callable(context_text) else context_text
         )
         if not confident:
-            _tick(waktu, "tunggu_ocr_untuk_petunjuk_bahasa", t0)
+            _tick(timings, "tunggu_ocr_untuk_petunjuk_bahasa", t0)
         if confident:
             lang_method = "deteksi_audio"
         elif text_cands:
@@ -583,6 +746,10 @@ def transcribe_audio_detailed(
         logprob_threshold=logprob_thr,
         compression_ratio_threshold=comp_ratio_thr,
     )
+    if audio_unsure and sum(len(seg["text"].split()) for seg in accepted) <= 2:
+        # Unsure language + a word or two over the whole file = Whisper's "you" / "Thank you." on music.
+        filtered_count += len(accepted)
+        accepted = []
 
     if accepted:
         status = "ok"
@@ -615,7 +782,7 @@ def transcribe_audio_detailed(
         "language_prob": round(lang_prob, 2) if lang_prob is not None else None,
         "reliability": reliability,
         "accepted_segments": len(accepted),
-        "waktu": waktu,
+        "waktu": timings,
         "filtered_segments": filtered_count,
         "status": status,
     }
@@ -725,14 +892,15 @@ def analyze_video_file(
     duration_hint: float | None = None,
     source_metadata: dict[str, Any] | None = None,
     subtitles: dict[str, Any] | None = None,
+    proxy_path: str | None = None,
 ) -> dict[str, Any]:
-    """Visual scenes (OCR/BLIP) and speech, merged into one timeline.
+    """Visual scenes (OCR + captions) and speech, merged into one timeline.
 
     Visual analysis runs in a worker thread while Whisper runs here (B2: total time ~= the slower
     of the two). Platform subtitles, when given, replace Whisper entirely.
     """
     if not os.path.exists(video_path):
-        raise FileNotFoundError(f"Fail video tidak ditemukan: {video_path}")
+        raise FileNotFoundError(f"Video file not found: {video_path}")
 
     meta = source_metadata or {}
     with ThreadPoolExecutor(max_workers=1) as pool:
@@ -755,6 +923,7 @@ def analyze_video_file(
             max_base64_frames=max_base64_frames,
             max_width=max_width,
             jpeg_quality=jpeg_quality,
+            proxy_path=proxy_path,
         )
 
         def context_text() -> str:
@@ -778,29 +947,55 @@ def analyze_video_file(
                 task=task,
                 context_text=context_text,
             )
-        audio_waktu = audio_result.get("waktu") or {}
-        _tick(audio_waktu, "total", t_audio)
+        audio_timings = audio_result.get("waktu") or {}
+        _tick(audio_timings, "total", t_audio)
         visual_result = visual_future.result()
         wall = time.perf_counter() - t_start
 
-    vis_waktu = visual_result.get("waktu") or {}
-    waktu_proses = {
+    visual_timings = visual_result.get("waktu") or {}
+    processing_times = {
         "total_analisis": round(wall, 2),
-        "visual": vis_waktu,
-        "audio": audio_waktu,
-        "hemat_karena_paralel": round(max(0.0, vis_waktu.get("total", 0) + audio_waktu.get("total", 0) - wall), 2),
+        "visual": visual_timings,
+        "audio": audio_timings,
+        "hemat_karena_paralel": round(max(0.0, visual_timings.get("total", 0) + audio_timings.get("total", 0) - wall), 2),
     }
 
-    durasi_detik = visual_result["durasi_detik"]
-    if durasi_detik <= 0 and duration_hint:
-        durasi_detik = int(round(float(duration_hint)))
+    duration_seconds = visual_result["durasi_detik"]
+    if duration_seconds <= 0 and duration_hint:
+        duration_seconds = int(round(float(duration_hint)))
 
     scenes = visual_result["kronologi_visual"]
-    metadata: dict[str, Any] = {"url": source_url, "durasi_detik": durasi_detik, "jumlah_adegan": len(scenes)}
+    metadata: dict[str, Any] = {"url": source_url, "durasi_detik": duration_seconds, "jumlah_adegan": len(scenes)}
     metadata.update(meta)
+    if visual_result.get("teks_berulang"):
+        metadata["teks_tetap_di_layar"] = visual_result["teks_berulang"]  # logo/watermark, removed per scene
+
+    segments = audio_result.get("segments") or []
+    condensed = None
+    mode = os.getenv("CONDENSE", "auto").strip().lower()
+    if mode == "1" or (mode == "auto" and len(_segments_text(segments)) / 4 > _env_int("CONDENSE_MIN_TOKENS", 6000)):
+        import condense
+
+        speakers = None
+        if os.getenv("DIARIZE", "1").strip() != "0" and segments:
+            t0 = time.perf_counter()
+            try:
+                labels = condense.diarize(_decode_audio_cached(audio_path if audio_path and os.path.exists(audio_path) else video_path), segments)
+                segments = [{**seg, "pembicara": lab} for seg, lab in zip(segments, labels)]
+                talk: dict[str, float] = {}
+                for seg in segments:
+                    talk[seg["pembicara"]] = talk.get(seg["pembicara"], 0.0) + seg["end"] - seg["start"]
+                total = sum(talk.values()) or 1.0
+                speakers = {k: f"{round(100 * v / total)}% waktu bicara" for k, v in sorted(talk.items())}
+            except Exception as exc:  # diarization is a bonus, never fail the analysis
+                speakers = {"error": f"{type(exc).__name__}: {str(exc)[:120]}"}
+            _tick(processing_times, "diarisasi", t0)
+        t0 = time.perf_counter()
+        condensed = condense.condense(segments, duration_seconds, meta.get("bab"))
+        _tick(processing_times, "ringkas_transkrip", t0)
 
     sources = {"subtitle_manual": "subtitle platform (manual)", "subtitle_auto": "subtitle otomatis platform"}
-    return {
+    result = {
         "metadata": metadata,
         "audio_info": {
             "sumber_transkrip": sources.get(audio_result.get("source", ""), "whisper"),
@@ -811,12 +1006,26 @@ def analyze_video_file(
             "segmen_diterima": audio_result["accepted_segments"],
             "segmen_dibuang_halusinasi": audio_result["filtered_segments"],
             "status": audio_result["status"],
+            **({"pembicara": speakers} if condensed and speakers else {}),
         },
-        "timeline": _build_timeline(scenes, audio_result.get("segments") or []),
+        "catatan_untuk_agent": _agent_notes(audio_result, scenes, bool(condensed)),
+        "bab": (condensed or {}).get("bab"),
+        "timeline": _build_timeline(scenes, [] if condensed else segments),
         "lampiran_gambar": visual_result["lampiran_gambar"],
-        "catatan_untuk_agent": _agent_notes(audio_result, scenes),
-        "waktu_proses_detik": waktu_proses,
+        "kutipan_kunci": (condensed or {}).get("kutipan_kunci"),
+        "waktu_proses_detik": processing_times,
+        "transkrip_lengkap": [{"start": round(x["start"], 2), "end": round(x["end"], 2), "text": x["text"], **({"pembicara": x["pembicara"]} if x.get("pembicara") else {})} for x in segments],
     }
+    return {k: v for k, v in result.items() if v is not None}
+
+
+# What the agent gets, in this order: the chapter map early and the key quotes last (LLMs use the
+# start and end of a long context best; Liu et al. 2023). transkrip_lengkap stays server-side.
+AGENT_KEYS = ("metadata", "audio_info", "catatan_untuk_agent", "bab", "timeline", "kutipan_kunci", "waktu_proses_detik")
+
+
+def agent_view(result: dict[str, Any]) -> dict[str, Any]:
+    return {k: result[k] for k in AGENT_KEYS if k in result}
 
 
 def _subtitle_audio_result(subs: dict[str, Any]) -> dict[str, Any]:
@@ -854,15 +1063,22 @@ def _build_timeline(scenes: list[dict[str, Any]], segments: list[dict[str, Any]]
     return timeline
 
 
-def _agent_notes(audio_result: dict[str, Any], scenes: list[dict[str, Any]]) -> list[str]:
+def _agent_notes(audio_result: dict[str, Any], scenes: list[dict[str, Any]], condensed: bool = False) -> list[str]:
     """Short reliability hints so the consuming agent knows what to trust."""
     notes = [
-        "timeline: tiap adegan berisi teks_layar (OCR) dan ucapan yang terdengar sejak adegan itu muncul sampai adegan berikutnya.",
+        "Video panjang, ucapan diringkas: 'bab' berisi kalimat asli bertimestamp yang dipilih per bab, 'kutipan_kunci' (di akhir) "
+        "berisi kalimat spesifik. Ini cuplikan, bukan transkrip lengkap: untuk kalimat utuh panggil get_transcript_range "
+        "(url, detik mulai-selesai) atau search_transcript (url, pertanyaan) sebelum menyimpulkan sesuatu tidak dibahas.",
+        "S1, S2, ... = pembicara hasil diarisasi otomatis (S1 paling banyak bicara); namanya tidak diketahui, tebak dari judul/konteks dan bisa keliru.",
+    ] if condensed else []
+    notes += [
+        "timeline: tiap adegan berisi teks_layar (OCR)" + ("." if condensed else " dan ucapan yang terdengar sejak adegan itu muncul sampai adegan berikutnya."),
         "Gambar terlampir dan teks_layar (OCR) adalah sumber paling andal; teks_layar bisa salah eja, cek gambarnya.",
+        "Gambar: contact sheet berisi semua adegan berurutan (waktu tertulis di tiap kotak) + beberapa frame besar pilihan (gambar_terlampir=true).",
         "Untuk detail di antara adegan (angka grafik yang beranimasi, kode, slide), panggil extract_video_frames dengan nilai 'detik'.",
     ]
     if any("deskripsi_visual" in s for s in scenes):
-        notes.append("deskripsi_visual adalah caption otomatis BLIP dan sering keliru; jangan dijadikan fakta tanpa melihat gambar.")
+        notes.append("deskripsi_visual adalah caption otomatis (Florence-2) dan bisa keliru; cocokkan dengan gambar sebelum dijadikan fakta.")
     if audio_result.get("reliability") == "rendah":
         notes.append("Transkrip berkeandalan rendah; ulangi dengan parameter language bila bahasa video diketahui.")
     elif audio_result["status"] != "ok":
@@ -918,11 +1134,11 @@ def analyze_video_url(
             _log_timing(valid_url, archived["waktu_proses_detik"])
             return archived
 
-    pre: dict[str, Any] = {}
+    pre_timings: dict[str, Any] = {}
     t0 = time.perf_counter()
     video_path, info = get_media(valid_url, _env_int("MAX_VIDEO_HEIGHT", 720))
-    _tick(pre, "unduh_video", t0)
-    pre["video_dari_cache"] = bool(info.get("_dari_cache"))
+    _tick(pre_timings, "unduh_video", t0)
+    pre_timings["video_dari_cache"] = bool(info.get("_dari_cache"))
     t0 = time.perf_counter()
     subtitles = fetch_subtitles(info, language=language, task=task)
     use_subs = os.getenv("USE_PLATFORM_SUBTITLES", "1").strip() != "0"
@@ -933,7 +1149,13 @@ def analyze_video_url(
         spoken = _spoken_language(video_path, whisper_model)
         if spoken:
             subtitles = fetch_subtitles(info, language=spoken, task=task)
-    _tick(pre, "cari_subtitle", t0)
+    _tick(pre_timings, "cari_subtitle", t0)
+    proxy = None
+    proxy_h = _env_int("SCAN_PROXY_HEIGHT", 240)
+    if proxy_h > 0 and float(info.get("duration") or 0) >= _env_float("SCAN_PROXY_MIN_SEC", 300):
+        t0 = time.perf_counter()
+        proxy = get_scan_proxy(valid_url, proxy_h)
+        _tick(pre_timings, "unduh_proxy_scan", t0)
     result = analyze_video_file(
         video_path=video_path,
         source_url=valid_url,
@@ -951,25 +1173,49 @@ def analyze_video_url(
         duration_hint=info.get("duration"),
         source_metadata=source_metadata(info),
         subtitles=subtitles,
+        proxy_path=proxy,
     )
     result["metadata"]["dianalisis_pada"] = time.strftime("%Y-%m-%d %H:%M")
     result["waktu_proses_detik"] = {
         "sumber": "analisis baru",
         "total": round(time.perf_counter() - t_total, 2),
-        **pre,
+        **pre_timings,
         **result.get("waktu_proses_detik", {}),
     }
     save_result(key, result)
+    save_result("transcript|" + valid_url, {"segmen": result.get("transkrip_lengkap", [])})
     _log_timing(valid_url, result["waktu_proses_detik"])
     return result
 
 
-def _log_timing(url: str, waktu: dict[str, Any]) -> None:
+_TRANSCRIPT_INDEX: dict[str, tuple[list[dict[str, Any]], Any]] = {}
+
+
+def transcript_tool(url: str, start: float | None = None, end: float | None = None, query: str | None = None, top_k: int = 6) -> dict[str, Any]:
+    """Full transcript access for an analyzed video: a time range, or a semantic search."""
+    import condense
+
+    valid_url = validate_video_url(url)
+    stored = load_result("transcript|" + valid_url)
+    if not stored or not stored.get("segmen"):
+        return {"error": "Transkrip belum ada: panggil analyze_video_url untuk URL ini dulu."}
+    segments = stored["segmen"]
+    if query:
+        if valid_url not in _TRANSCRIPT_INDEX:  # ponytail: unbounded per-process cache, fine for a few videos
+            sents = condense.sentences(segments)
+            _TRANSCRIPT_INDEX[valid_url] = (sents, condense.embed([x["text"] for x in sents]))
+        sents, emb = _TRANSCRIPT_INDEX[valid_url]
+        return {"query": query, "hasil": condense.search(sents, emb, query, top_k)}
+    lo, hi = float(start or 0), float(end if end is not None else (start or 0) + 300)
+    return {"waktu": f"{format_timestamp(lo)}-{format_timestamp(hi)}", "teks": condense.transcript_range(segments, lo, hi)}
+
+
+def _log_timing(url: str, timings: dict[str, Any]) -> None:
     """One JSON line per call on stderr (safe for MCP stdio; shows in the client's MCP log)."""
     import json
     import sys
 
-    print(f"[video-to-context] {url} waktu_proses_detik={json.dumps(waktu, ensure_ascii=False)}", file=sys.stderr, flush=True)
+    print(f"[video-to-context] {url} waktu_proses_detik={json.dumps(timings, ensure_ascii=False)}", file=sys.stderr, flush=True)
 
 
 def extract_frames_at_timestamps(
@@ -981,7 +1227,7 @@ def extract_frames_at_timestamps(
     """Download video from URL and extract sharp frames at specific timestamps (seconds)."""
     valid_url = validate_video_url(url)
     if not timestamps:
-        raise ValueError("Daftar timestamps tidak boleh kosong.")
+        raise ValueError("The timestamps list must not be empty.")
 
     clean_ts: list[float] = []
     for ts in sorted({round(max(0.0, float(t)), 1) for t in timestamps}):
@@ -990,24 +1236,24 @@ def extract_frames_at_timestamps(
             break
 
     # Shared cache: no re-download right after analyze_video_url.
-    waktu: dict[str, Any] = {}
+    timings: dict[str, Any] = {}
     t_total = t0 = time.perf_counter()
     video_path, info = get_media(valid_url, 720)
-    _tick(waktu, "unduh_video", t0)
-    waktu["video_dari_cache"] = bool(info.get("_dari_cache"))
+    _tick(timings, "unduh_video", t0)
+    timings["video_dari_cache"] = bool(info.get("_dari_cache"))
     t0 = time.perf_counter()
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
-        raise RuntimeError(f"OpenCV tidak dapat membuka video: {video_path}")
+        raise RuntimeError(f"OpenCV could not open the video: {video_path}")
 
     frames_out: list[dict[str, Any]] = []
-    durasi_detik = 0
+    duration_seconds = 0
     try:
         raw_fps = cap.get(cv2.CAP_PROP_FPS)
         fps = raw_fps if raw_fps and not math.isnan(raw_fps) and raw_fps > 0 else 25.0
         frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
         duration_sec = (frame_count / fps) if frame_count > 0 else float(info.get("duration") or 0.0)
-        durasi_detik = int(round(duration_sec))
+        duration_seconds = int(round(duration_sec))
 
         for ts in clean_ts:
             seek_sec = min(ts, max(0.0, duration_sec - 0.1)) if duration_sec > 0 else ts
@@ -1030,14 +1276,14 @@ def extract_frames_at_timestamps(
 
     metadata: dict[str, Any] = {
         "url": valid_url,
-        "durasi_detik": durasi_detik,
+        "durasi_detik": duration_seconds,
         **source_metadata(info),
     }
-    _tick(waktu, "ekstrak_frame", t0)
-    _tick(waktu, "total", t_total)
-    _log_timing(valid_url, waktu)
+    _tick(timings, "ekstrak_frame", t0)
+    _tick(timings, "total", t_total)
+    _log_timing(valid_url, timings)
     return {
         "metadata": metadata,
         "frames": frames_out,
-        "waktu_proses_detik": waktu,
+        "waktu_proses_detik": timings,
     }
