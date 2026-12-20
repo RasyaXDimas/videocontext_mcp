@@ -110,4 +110,17 @@ out = cd.condense(long, 2400, budget_tokens=400)
 assert [b["mulai"] for b in out["bab"]] == [0.0, 1200.0] and sum(len(x) for b in out["bab"] for x in b["inti"]) / 4 < 450
 yt = cd.condense(long, 2400, platform_chapters=[{"detik": 0, "judul": "A"}, {"detik": 600, "judul": "B"}], budget_tokens=400)
 assert [b.get("judul") for b in yt["bab"]] == ["A", "B"]
+# Diarization logic (no model): two well-separated voices are found, and a segment is cut where
+# the speaker changes, using word times.
+import numpy as _np
+_rng = _np.random.default_rng(1)
+_a, _b = _np.eye(8)[0], _np.eye(8)[1]
+_emb = _np.stack([v + 0.1 * _rng.standard_normal(8) for v in [_a] * 30 + [_b] * 10])
+_emb /= _np.linalg.norm(_emb, axis=1, keepdims=True)
+_lab = cd.label_windows(_emb, _np.array([(i, i + 2.0) for i in range(40)]))
+assert list(_lab[:30]) == [0] * 30 and list(_lab[30:]) == [1] * 10, _lab
+_seg = [{"start": 0.0, "end": 6.0, "text": "halo apa kabar baik", "words": [(0.0, 1.0, " halo"), (1.0, 2.0, " apa"), (2.0, 3.0, " kabar"), (4.0, 5.0, " baik")]}]
+_out = cd.split_by_speaker(_seg, [(0.0, 3.5, "S1"), (3.5, 6.0, "S2")])
+assert [(o["text"], o["pembicara"], o["start"]) for o in _out] == [("halo apa kabar", "S1", 0.0), ("baik", "S2", 4.0)], _out
+assert "words" not in _out[0]
 print("checks ok")

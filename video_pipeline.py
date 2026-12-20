@@ -654,7 +654,8 @@ def _filter_whisper_segments(
             continue
         text = clean_text(seg.get("text"))
         if text:
-            accepted.append({"start": float(seg.get("start", 0.0)), "end": float(seg.get("end", 0.0)), "text": text})
+            accepted.append({"start": float(seg.get("start", 0.0)), "end": float(seg.get("end", 0.0)), "text": text,
+                             **({"words": seg["words"]} if seg.get("words") else {})})
     return accepted, filtered_count
 
 
@@ -693,6 +694,10 @@ def transcribe_audio_detailed(
     if audio is None or audio.size == 0:
         return {"text": "", "segments": [], "language": None, "accepted_segments": 0, "filtered_segments": 0, "status": "empty", "waktu": timings}
 
+    # Word times let diarization split a segment where the speaker changes: batched segments run
+    # ~27 s, and in a fast conversation most of them hold more than one voice.
+    words = os.getenv("DIARIZE", "1").strip() != "0" and audio.size / 16000 >= _env_int("DIARIZE_MIN_SEC", 600)
+
     def run(lang: str | None) -> dict[str, Any]:
         t_run = time.perf_counter()
         # Batched decoding of VAD chunks: 5.5x faster on GPU at the same WER (26.5-min talk:
@@ -704,6 +709,7 @@ def transcribe_audio_detailed(
             segs, info = BatchedInferencePipeline(model).transcribe(
                 audio, language=lang, task=chosen_task, batch_size=batch,
                 beam_size=_env_int("WHISPER_BEAM_SIZE", 1),  # greedy: same speed, WER 4.2% vs 4.8% (turbo)
+                word_timestamps=words,
             )
         else:
             segs, info = model.transcribe(
@@ -712,6 +718,7 @@ def transcribe_audio_detailed(
                 task=chosen_task,
                 vad_filter=use_vad,
                 condition_on_previous_text=False,
+                word_timestamps=words,
             )
         segments = [
             {
@@ -721,6 +728,7 @@ def transcribe_audio_detailed(
                 "avg_logprob": sg.avg_logprob,
                 "no_speech_prob": sg.no_speech_prob,
                 "compression_ratio": sg.compression_ratio,
+                **({"words": [(w.start, w.end, w.word) for w in sg.words]} if sg.words else {}),
             }
             for sg in segs
         ]
@@ -1006,8 +1014,8 @@ def analyze_video_file(
         if os.getenv("DIARIZE", "1").strip() != "0" and segments:
             t0 = time.perf_counter()
             try:
-                labels = condense.diarize(_decode_audio_cached(audio_path if audio_path and os.path.exists(audio_path) else video_path), segments)
-                segments = [{**seg, "pembicara": lab} for seg, lab in zip(segments, labels)]
+                turns = condense.diarize(_decode_audio_cached(audio_path if audio_path and os.path.exists(audio_path) else video_path), segments)
+                segments = condense.split_by_speaker(segments, turns)
                 talk: dict[str, float] = {}
                 for seg in segments:
                     talk[seg["pembicara"]] = talk.get(seg["pembicara"], 0.0) + seg["end"] - seg["start"]

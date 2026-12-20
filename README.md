@@ -17,7 +17,7 @@ Everything runs locally. No API keys, no cloud calls besides downloading the vid
 - **Robust language detection**: when audio language ID is unsure, the title, description, and OCR text break the tie.
 - **Hallucination filtering**: drops non-speech / low-confidence / looping Whisper segments and reports transcript reliability.
 - **Zoom in later**: `extract_video_frames` grabs sharp frames at any second, reusing the cached download.
-- **Long videos stay small**: past ~30 min of speech the transcript becomes chapters (platform chapters, or embedding-based topic segmentation) with verbatim key sentences picked by MMR, speaker labels (WavLM diarization) and key quotes: a 2.4 h podcast drops from ~39k to ~10k text tokens. `get_transcript_range` and `search_transcript` fetch the exact words on demand; with them an agent answered 30/30 test questions at ~1 call per question.
+- **Long videos stay small**: past ~30 min of speech the transcript becomes chapters (platform chapters, or embedding-based topic segmentation) with verbatim key sentences picked by MMR, speaker labels (ECAPA x-vectors + spectral clustering, cut at word level) and key quotes: a 2.4 h podcast drops from ~39k to ~10k text tokens. `get_transcript_range` and `search_transcript` fetch the exact words on demand; with them an agent answered 30/30 test questions at ~1 call per question.
 - **Fast scan**: long videos are scanned on a 240p copy; only the chosen scenes are read at 720p (2.4 h podcast: 712 s -> 280 s on a T4).
 - **Fast repeats**: downloads are cached (TTL + size cap); analysis results are archived permanently, so repeat calls return instantly, even after the link dies.
 - **Two transports**: `stdio` for desktop MCP clients, or HTTP (Streamable HTTP MCP at `/mcp` + a REST API).
@@ -181,7 +181,7 @@ All settings are optional; see [`.env.example`](.env.example) for the full list.
 | `MAX_BASE64_FRAMES` / `MAX_BASE64_FRAMES_CAP` | `6` / `10` | Large detail frames, same scaling |
 | `CONDENSE` / `CONDENSE_MIN_TOKENS` / `CONDENSE_TOKENS` | `auto` / `6000` / `4000` | Chapter condensation: `auto` above the transcript size, `1` always, `0` never; token budget of the chapter text |
 | `CONDENSE_EMBED_MODEL` | `intfloat/multilingual-e5-small` | Embeddings for chapters, MMR and search |
-| `DIARIZE` / `DIARIZE_THRESHOLD` | `1` / `0.8` | Speaker labels in condensed transcripts (`microsoft/wavlm-base-plus-sv`) |
+| `DIARIZE` / `DIARIZE_MODEL` / `DIARIZE_MIN_SEC` | `1` / `speechbrain/spkrec-ecapa-voxceleb` / `600` | Speaker labels in condensed transcripts; Whisper adds word times (to cut segments at speaker changes) for audio at least this long |
 | `SCAN_PROXY_HEIGHT` / `SCAN_PROXY_MIN_SEC` | `240` / `300` | Scan videos at least this long on a low-res copy (`0` = off) |
 | `SCAN_MODE` | `auto` | `auto`: proxy if available, else keyframes only for videos over 5 min; `keyframe`: 6-24x faster scan that finds ~50-80% of the on-screen text; `full` |
 | `MEDIA_CACHE_TTL_MIN` / `MEDIA_CACHE_MAX_MB` | `60` / `2048` | Download cache lifetime and size |
