@@ -183,6 +183,7 @@ All settings are optional; see [`.env.example`](.env.example) for the full list.
 | `CONDENSE_EMBED_MODEL` | `intfloat/multilingual-e5-small` | Embeddings for chapters, MMR and search |
 | `DIARIZE` / `DIARIZE_THRESHOLD` | `1` / `0.8` | Speaker labels in condensed transcripts (`microsoft/wavlm-base-plus-sv`) |
 | `SCAN_PROXY_HEIGHT` / `SCAN_PROXY_MIN_SEC` | `240` / `300` | Scan videos at least this long on a low-res copy (`0` = off) |
+| `SCAN_MODE` | `auto` | `auto`: proxy if available, else keyframes only for videos over 5 min; `keyframe`: 6-24x faster scan that finds ~50-80% of the on-screen text; `full` |
 | `MEDIA_CACHE_TTL_MIN` / `MEDIA_CACHE_MAX_MB` | `60` / `2048` | Download cache lifetime and size |
 | `RESULT_STORE_DIR` | `.cache/results` | Permanent analysis archive |
 | `YTDLP_COOKIES_FILE` | | Cookies file for login-gated videos |

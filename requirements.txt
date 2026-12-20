@@ -1,4 +1,4 @@
-yt-dlp>=2025.1.0
+yt-dlp[default]>=2026.12.12
 opencv-python-headless>=4.10.0
 faster-whisper>=1.2.0
 av>=11,<16

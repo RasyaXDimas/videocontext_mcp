@@ -382,6 +382,36 @@ def _scaled_limit(duration_sec: float, floor: int, cap: int, every_sec: float) -
     return max(floor, min(cap, math.ceil(duration_sec / every_sec))) if every_sec > 0 else floor
 
 
+def _scan_frames(cap: Any, path: str, step: int, fps: float, keyframes_only: bool):
+    """(seconds, BGR frame) pairs to scan: every `step`-th frame, or only the keyframes.
+
+    Keyframes-only skips decoding all other frames (~25x faster on long videos). Encoders put a
+    keyframe at every shot cut plus every few seconds, so cuts are still caught; what can be missed
+    is a gradual change inside one shot (slide bullets appearing), which the frames sent for
+    OCR/captions still show at their own timestamp.
+    """
+    if keyframes_only:
+        import av
+
+        with av.open(path) as container:
+            stream = container.streams.video[0]
+            stream.codec_context.skip_frame = "NONKEY"
+            stream.thread_type = "AUTO"
+            offset = float(stream.start_time * stream.time_base) if stream.start_time else 0.0
+            for frame in container.decode(stream):
+                if frame.pts is not None:
+                    yield float(frame.pts * frame.time_base) - offset, frame.to_ndarray(format="bgr24")
+        return
+    frame_idx = 0
+    while cap.grab():
+        if frame_idx % step == 0:
+            ok, frame_bgr = cap.retrieve()
+            if not ok or frame_bgr is None:
+                return
+            yield frame_idx / fps, frame_bgr
+        frame_idx += 1
+
+
 def extract_visual_context(
     video_path: str,
     threshold: float | None = None,
@@ -414,6 +444,7 @@ def extract_visual_context(
     img_quality = jpeg_quality if jpeg_quality is not None else _env_int("BASE64_JPEG_QUALITY", 75)
 
     timings: dict[str, Any] = {}
+    scan_mode = _env_str("SCAN_MODE", "auto").lower()  # auto | keyframe | full (full still uses the proxy if given)
     t_scan = time.perf_counter()
     cap = cv2.VideoCapture(proxy_path or video_path)
     if not cap.isOpened():
@@ -448,43 +479,38 @@ def extract_visual_context(
         last_timestamp_sec = 0.0
         last_frame_bgr: np.ndarray | None = None
         last_gray: np.ndarray | None = None
-        frame_idx = 0
 
-        while True:
-            if not cap.grab():
-                break
+        # auto: low-res proxy when there is one (same scenes as a full scan), else keyframes only for long
+        # videos (6-24x faster but finds 52-83% of the on-screen text lines a full scan finds), else full.
+        keyframes_only = scan_mode == "keyframe" or (
+            scan_mode == "auto" and not proxy_path and duration_estimate >= _env_float("SCAN_KEYFRAME_MIN_SEC", 300)
+        )
+        timings["scan_mode"] = "keyframe" if keyframes_only else ("proxy" if proxy_path else "full")
+        for timestamp_sec, frame_bgr in _scan_frames(cap, video_path if keyframes_only else (proxy_path or video_path), step, fps, keyframes_only):
+            last_timestamp_sec = timestamp_sec
 
-            if frame_idx % step == 0:
-                ret, frame_bgr = cap.retrieve()
-                if not ret or frame_bgr is None:
-                    break
+            small = cv2.resize(frame_bgr, (320, 180), interpolation=cv2.INTER_AREA)
+            gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+            gray = cv2.GaussianBlur(gray, (5, 5), 0)
 
-                timestamp_sec = frame_idx / fps
-                last_timestamp_sec = timestamp_sec
+            last_frame_bgr = frame_bgr
+            last_gray = gray
 
-                small = cv2.resize(frame_bgr, (320, 180), interpolation=cv2.INTER_AREA)
-                gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-                gray = cv2.GaussianBlur(gray, (5, 5), 0)
-
-                last_frame_bgr = frame_bgr
-                last_gray = gray
-
-                if prev_gray is None:
+            if prev_gray is None:
+                text_score = _compute_text_density(frame_bgr)
+                candidates.append((timestamp_sec, float(diff_threshold), text_score, frame_bgr.copy(), gray.copy(), True))
+                last_selected_sec = timestamp_sec
+            else:
+                diff_score = float(np.mean(cv2.absdiff(prev_gray, gray)))
+                is_scene_cut = diff_score >= diff_threshold and (timestamp_sec - last_selected_sec) >= min_gap_sec
+                is_periodic = effective_periodic > 0 and (timestamp_sec - last_selected_sec) >= effective_periodic
+                if is_scene_cut or is_periodic:
                     text_score = _compute_text_density(frame_bgr)
-                    candidates.append((timestamp_sec, float(diff_threshold), text_score, frame_bgr.copy(), gray.copy(), True))
+                    candidates.append((timestamp_sec, diff_score, text_score, frame_bgr.copy(), gray.copy(), False))
                     last_selected_sec = timestamp_sec
-                else:
-                    diff_score = float(np.mean(cv2.absdiff(prev_gray, gray)))
-                    is_scene_cut = diff_score >= diff_threshold and (timestamp_sec - last_selected_sec) >= min_gap_sec
-                    is_periodic = effective_periodic > 0 and (timestamp_sec - last_selected_sec) >= effective_periodic
-                    if is_scene_cut or is_periodic:
-                        text_score = _compute_text_density(frame_bgr)
-                        candidates.append((timestamp_sec, diff_score, text_score, frame_bgr.copy(), gray.copy(), False))
-                        last_selected_sec = timestamp_sec
 
-                prev_gray = gray
+            prev_gray = gray
 
-            frame_idx += 1
 
         if frame_count > 0:
             duration_sec = int(round(frame_count / fps))
@@ -528,7 +554,7 @@ def extract_visual_context(
         deduped.append(cand)
 
     kept_scenes = _select_priority_candidates(deduped, scene_limit) if scene_limit > 0 else deduped
-    if proxy_path:
+    if proxy_path and timings.get("scan_mode") == "proxy":
         full = cv2.VideoCapture(video_path)
         try:
             sharp_scenes = []

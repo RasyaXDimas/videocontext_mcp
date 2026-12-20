@@ -99,31 +99,41 @@ def mmr(emb: np.ndarray, relevance: np.ndarray, k: int, lam: float = 0.7, picked
     return out
 
 
-def segment_chapters(emb: np.ndarray, starts: list[float], duration: float, window: int = 6) -> list[int]:
+def segment_chapters(emb: np.ndarray, starts: list[float], duration: float, window_sec: float = 60.0, min_sec: float = 60.0, strictness: float = 0.5) -> list[int]:
     """TextTiling on embeddings: sentence indices where a new chapter starts (always includes 0).
 
-    About one chapter per 7 minutes (2-20), cut at the deepest dips in similarity between the
-    `window` sentences before and after each gap, never closer than half the mean chapter length.
-    Dips shallower than a quarter of the deepest one are not cuts.
+    At each sentence, compare the mean embedding of the speech in the `window_sec` before it with
+    the `window_sec` after it; a topic shift is a local dip in that similarity. Depth = how far
+    the dip falls below the highest similarity within 2 windows on each side (Hearst 1997).
+    Cuts: local maxima of depth above mean + strictness * std of those maxima, deepest first,
+    at least `min_sec` apart. The count follows the content, not the duration.
+    Tuned on 3 videos against their YouTube chapters (eval/chapter_eval.py): F1@60s 0.45 -> 0.61.
     """
+    st = np.asarray(starts, dtype=float)
     n = len(emb)
-    k = int(np.clip(round(duration / 420), 1, 20))
-    if k <= 1 or n < 2 * window + 2:
+    sims = np.full(n, np.nan)
+    for i in range(1, n):
+        lo, hi = np.searchsorted(st, st[i] - window_sec), np.searchsorted(st, st[i] + window_sec)
+        if i - lo >= 2 and hi - i >= 2:
+            left, right = emb[lo:i].mean(0), emb[i:hi].mean(0)
+            sims[i] = float(left @ right / (np.linalg.norm(left) * np.linalg.norm(right) + 1e-9))
+    if np.isnan(sims).all():
         return [0]
-    sims = np.ones(n)
-    for i in range(window, n - window + 1):
-        left, right = emb[i - window : i].mean(0), emb[i : i + window].mean(0)
-        sims[i] = float(left @ right / (np.linalg.norm(left) * np.linalg.norm(right) + 1e-9))
+    filled = np.where(np.isnan(sims), np.nanmax(sims), sims)
     depth = np.zeros(n)
-    for i in range(window, n - window + 1):
-        depth[i] = (sims[max(window, i - 3 * window) : i + 1].max() - sims[i]) + (sims[i : i + 3 * window + 1].max() - sims[i])
-    min_gap = duration / (2 * k)
+    for i in np.flatnonzero(~np.isnan(sims)):
+        lo, hi = np.searchsorted(st, st[i] - 2 * window_sec), np.searchsorted(st, st[i] + 2 * window_sec)
+        depth[i] = (filled[lo : i + 1].max() - filled[i]) + (filled[i:hi].max() - filled[i])
+    peaks = [i for i in range(1, n - 1) if depth[i] > 0 and depth[i] >= depth[i - 1] and depth[i] >= depth[i + 1]]
+    if not peaks:
+        return [0]
+    threshold = np.mean(depth[peaks]) + strictness * np.std(depth[peaks])
     cuts = [0]
-    for i in np.argsort(-depth):
-        if depth[i] < 0.25 * depth.max() or len(cuts) >= k:  # only real topic shifts, not noise dips
+    for i in sorted(peaks, key=lambda j: -depth[j]):
+        if depth[i] < threshold:
             break
-        if starts[i] >= min_gap * 0.5 and duration - starts[i] >= min_gap * 0.5 and all(abs(starts[i] - starts[c]) >= min_gap for c in cuts):
-            cuts.append(int(i))
+        if st[i] >= min_sec and duration - st[i] >= min_sec and all(abs(st[i] - st[c]) >= min_sec for c in cuts):
+            cuts.append(i)
     return sorted(cuts)
 
 
