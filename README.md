@@ -1,1 +1,196 @@
 # videocontext_mcp
+
+**Let AI agents watch videos.** An [MCP](https://modelcontextprotocol.io) server that turns a video URL (YouTube, X/Twitter, Instagram, TikTok, or a public MP4) into an agent-ready timeline: what is **on screen** (OCR, captions), what is **said** (platform subtitles or Whisper), and **timestamped keyframes** the agent can look at.
+
+Everything runs locally. No API keys, no cloud calls besides downloading the video.
+
+---
+
+## Features
+
+- **One merged timeline**: each scene carries its on-screen text and the speech heard while it was on screen.
+- **Smart keyframes**: scene-cut detection + periodic sampling + final frame, deduplicated and ranked by change and text density. Long videos get proportionally more scenes.
+- **Accurate on-screen text**: RapidOCR (PP-OCR) reads slides, charts, and code; BLIP captions are used only when a frame has no readable text.
+- **Speech that skips the heavy work when it can**: uses the platform's own subtitles (manual or original-language ASR, never machine translations), and falls back to [faster-whisper](https://github.com/SYSTRAN/faster-whisper) with VAD and batched GPU decoding.
+- **Robust language detection**: when audio language ID is unsure, the title, description, and OCR text break the tie.
+- **Hallucination filtering**: drops non-speech / low-confidence / looping Whisper segments and reports transcript reliability.
+- **Zoom in later**: `extract_video_frames` grabs sharp frames at any second, reusing the cached download.
+- **Fast repeats**: downloads are cached (TTL + size cap); analysis results are archived permanently, so repeat calls return instantly, even after the link dies.
+- **Two transports**: `stdio` for desktop MCP clients, or HTTP (Streamable HTTP MCP at `/mcp` + a REST API).
+
+## How it works
+
+```
+URL ──► yt-dlp (≤720p, cached) ──┬──► OpenCV scene detection ──► RapidOCR / BLIP ──┐
+                                 │                                                  ├──► timeline + keyframes
+                                 └──► platform subtitles ─or─ faster-whisper ───────┘
+```
+
+Visual and audio analysis run in parallel, so total time is about the slower of the two.
+
+## Requirements
+
+- Python 3.10+ (developed on 3.12)
+- [FFmpeg](https://ffmpeg.org/download.html) on `PATH` (yt-dlp needs it to merge video and audio)
+- Optional: an NVIDIA GPU with CUDA 12. Works on CPU, but much slower.
+
+## Installation
+
+```bash
+git clone https://github.com/RasyaXDimas/videocontext_mcp.git
+cd videocontext_mcp
+python -m venv .venv
+
+# Windows
+.venv\Scripts\activate
+# macOS / Linux
+source .venv/bin/activate
+
+# GPU only: install the CUDA build of PyTorch first (see https://pytorch.org/get-started/locally/)
+pip install torch --index-url https://download.pytorch.org/whl/cu124
+
+pip install -r requirements.txt
+cp .env.example .env   # optional: tune settings
+```
+
+Models (Whisper, BLIP, OCR) download automatically on first use.
+
+## Usage
+
+### With an MCP client (stdio)
+
+**Claude Code**
+
+```bash
+claude mcp add videocontext -- /path/to/videocontext_mcp/.venv/bin/python /path/to/videocontext_mcp/main.py --mode stdio
+```
+
+**Claude Desktop** (`claude_desktop_config.json`)
+
+```json
+{
+  "mcpServers": {
+    "videocontext": {
+      "command": "C:\\path\\to\\videocontext_mcp\\.venv\\Scripts\\python.exe",
+      "args": ["C:\\path\\to\\videocontext_mcp\\main.py", "--mode", "stdio"]
+    }
+  }
+}
+```
+
+Then just ask: *"Summarize this video: https://youtu.be/..."*
+
+### As an HTTP server
+
+```bash
+python main.py --mode http --port 8000
+# Windows shortcut (keeps model caches inside the project folder):
+./start_server.ps1
+```
+
+| Endpoint | Description |
+|---|---|
+| `POST /mcp` | Streamable HTTP MCP endpoint |
+| `POST /api/analyze` | Full analysis (JSON body mirrors the `analyze_video_url` tool) |
+| `POST /api/frames` | Frames at given timestamps |
+| `GET /health` | Device and model info |
+| `GET /docs` | Interactive OpenAPI docs |
+
+```bash
+curl -X POST http://localhost:8000/api/analyze \
+  -H "Content-Type: application/json" \
+  -d '{"url": "https://www.youtube.com/watch?v=..."}'
+```
+
+## MCP tools
+
+### `analyze_video_url`
+
+| Argument | Default | Description |
+|---|---|---|
+| `url` | required | Video URL |
+| `language` | auto | ISO-639-1 code (`"en"`, `"id"`, ...) to force the speech language |
+| `task` | `transcribe` | `translate` = English transcript |
+| `whisper_model` | from `.env` | e.g. `small`, `medium`, `turbo` |
+| `scene_threshold` | `22.0` | Frame-difference threshold for scene cuts |
+| `periodic_interval_sec` | `2.0` | Periodic sampling interval (catches gradual animations) |
+| `max_keyframes` | `8` | Images attached (grows with video length) |
+| `refresh` | `false` | Ignore the archive and re-analyze |
+
+Returns a JSON summary followed by labelled keyframe images. Output keys are in Indonesian:
+
+```jsonc
+{
+  "metadata": { "judul": "...", "uploader": "...", "durasi_detik": 312, "bab": [...], ... },
+  "audio_info": { "sumber_transkrip": "whisper", "bahasa_terdeteksi": "en", "keandalan_transkrip": "tinggi", ... },
+  "timeline": [
+    { "waktu": "00:00", "detik": 0.0, "teks_layar": "Intro slide title", "ucapan": "[00:01] Hello everyone ..." },
+    { "waktu": "00:14", "detik": 14.5, "deskripsi_visual": "a man standing in front of a whiteboard", "ucapan": "..." }
+  ],
+  "catatan_untuk_agent": ["...reliability hints for the agent..."],
+  "waktu_proses_detik": { "total": 41.2, ... }
+}
+```
+
+| Key | Meaning |
+|---|---|
+| `judul` / `deskripsi_sumber` / `bab` | title / description / chapters |
+| `teks_layar` | on-screen text (OCR) |
+| `deskripsi_visual` | BLIP caption (only when there's no text) |
+| `ucapan` | speech during the scene |
+| `keandalan_transkrip` | transcript reliability: `tinggi` (high), `sedang` (medium), `rendah` (low) |
+| `catatan_untuk_agent` | notes telling the agent what to trust |
+| `waktu_proses_detik` | processing time breakdown |
+
+### `extract_video_frames`
+
+| Argument | Default | Description |
+|---|---|---|
+| `url` | required | Video URL |
+| `timestamps` | required | Up to 10 seconds, e.g. `[8.0, 9.5, 11.8]` |
+| `max_width` | `960` | Output JPEG width |
+
+Use it to read chart numbers, code, or slides between the keyframes.
+
+## Configuration
+
+All settings are optional; see [`.env.example`](.env.example) for the full list.
+
+| Variable | Default | Description |
+|---|---|---|
+| `WHISPER_MODEL` | `small` | faster-whisper model (`small`, `medium`, `large-v3`, `turbo`, ...) |
+| `WHISPER_BATCH_SIZE` | `16` (GPU) | Batched decoding; lower to `8` if VRAM is tight, `0` = sequential |
+| `USE_PLATFORM_SUBTITLES` | `1` | Use platform subtitles when available and skip Whisper |
+| `OCR_MIN_CONFIDENCE` | `0.5` | Drop OCR text below this confidence |
+| `BLIP_MODEL` | `Salesforce/blip-image-captioning-base` | Captioning model |
+| `MAX_VIDEO_HEIGHT` | `720` | Download resolution cap |
+| `MAX_SCENES` / `MAX_SCENES_CAP` | `16` / `60` | Scenes for short videos / upper bound for long ones |
+| `MAX_BASE64_FRAMES` / `MAX_BASE64_FRAMES_CAP` | `8` / `16` | Attached images, same scaling |
+| `MEDIA_CACHE_TTL_MIN` / `MEDIA_CACHE_MAX_MB` | `60` / `2048` | Download cache lifetime and size |
+| `RESULT_STORE_DIR` | `.cache/results` | Permanent analysis archive |
+| `YTDLP_COOKIES_FILE` | | Cookies file for login-gated videos |
+
+## Project structure
+
+```
+main.py                  # MCP server (stdio / HTTP) + REST API
+video_pipeline.py        # scene detection, OCR, BLIP, Whisper, timeline merge
+media_source.py          # yt-dlp download cache, subtitles, metadata, result archive
+utils.py                 # helpers (timestamps, URL validation, image encoding)
+test_pipeline_checks.py  # fast self-checks (no downloads)
+```
+
+## Testing
+
+```bash
+python test_pipeline_checks.py   # prints "checks ok"
+```
+
+## Notes
+
+- Only analyze videos you have the right to access. Respect each platform's terms of service.
+- First run is slow while models download; later runs reuse them.
+
+## License
+
+[MIT](LICENSE) © 2026 Mochammad Rasya Dimas Chamdani

@@ -1,0 +1,30 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Secrets / local config
+.env
+.env.*
+!.env.example
+cookies*.txt
+
+# Model weights, downloads, analysis archive
+.cache/
+
+# Notebooks (local experiments)
+*.ipynb
+.ipynb_checkpoints/
+
+# Tooling / misc
+.playwright-mcp/
+.vscode/
+.idea/
+*.log
+*.zip
+last_video_context.json
+.DS_Store
+Thumbs.db
