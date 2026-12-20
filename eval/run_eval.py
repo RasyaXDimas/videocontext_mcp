@@ -39,14 +39,18 @@ def normalize(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-def reference_text(info: dict, lang: str) -> str | None:
-    """Manual subtitle track `lang` only (never auto captions)."""
-    tracks = (info.get("subtitles") or {}).get(lang)
+def reference_text(info: dict, lang: str, auto: bool = False) -> str | None:
+    """Manual subtitle track `lang` (the reference), or with auto=True the platform's automatic
+    captions in that language (a third system to score: what users get when Whisper is skipped)."""
+    pool = info.get("automatic_captions" if auto else "subtitles") or {}
+    base = lang.split("-")[0] if auto else lang  # named manual tracks look like "en-j3PyPqV-e1s"
+    tracks = pool.get(f"{base}-orig") or pool.get(base)
     if not tracks:
         return None
     os.environ["USE_PLATFORM_SUBTITLES"] = "1"
     try:
-        subs = ms.fetch_subtitles({"subtitles": {lang: tracks}, "automatic_captions": {}}, language=lang)
+        given = {"subtitles": {}, "automatic_captions": {lang: tracks}} if auto else {"subtitles": {lang: tracks}, "automatic_captions": {}}
+        subs = ms.fetch_subtitles(given, language=lang)
     finally:
         os.environ["USE_PLATFORM_SUBTITLES"] = "0"
     return " ".join(s["text"] for s in subs["segments"]) if subs else None
@@ -148,8 +152,19 @@ def evaluate(video: dict) -> dict:
         if ref:
             r, h = normalize(ref), normalize(hyp)
             row["accuracy"] = {"wer": round(jiwer.wer(r, h), 4), "ref_words": len(r.split()), "hyp_words": len(h.split())}
+            auto = reference_text(info, video["ref_lang"], auto=True)
+            if auto:
+                row["accuracy"]["wer_subtitle_otomatis"] = round(jiwer.wer(r, normalize(auto)), 4)
         else:
             row["accuracy"] = {"error": f"no manual '{video['ref_lang']}' subtitles"}
+    elif video.get("compare_auto_lang"):
+        # No manual subtitles: Whisper vs the platform's auto captions. Disagreement, not accuracy
+        # (both can be wrong), but a large value flags something to check.
+        _, info = ms.get_media(video["url"], int(os.getenv("MAX_VIDEO_HEIGHT", "720")))
+        auto = reference_text(info, video["compare_auto_lang"], auto=True)
+        if auto:
+            a, h = normalize(auto), normalize(hyp)
+            row["accuracy"] = {"beda_vs_subtitle_otomatis": round(jiwer.wer(a, h), 4), "auto_words": len(a.split()), "hyp_words": len(h.split())}
     (OUT / f"{video['name']}.json").write_text(json.dumps(result, ensure_ascii=False, indent=1), encoding="utf-8")
     return row
 

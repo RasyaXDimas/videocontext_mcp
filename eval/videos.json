@@ -1,9 +1,75 @@
 [
-  {"name": "short",   "url": "https://www.youtube.com/watch?v=jNQXAC9IVRw", "case": "19 s, very short",                 "ref_lang": "en"},
-  {"name": "messi",   "url": "https://www.youtube.com/watch?v=vzy-34XaV50", "case": "visual-only, famous person",       "ref_lang": null},
-  {"name": "music",   "url": "https://www.youtube.com/watch?v=J55nQdll1ak", "case": "static image, no speech",          "ref_lang": null, "expect_no_speech": true},
-  {"name": "anim",    "url": "https://www.youtube.com/watch?v=aircAruvnKk", "case": "animation + on-screen text",       "ref_lang": "en"},
-  {"name": "id",      "url": "https://www.youtube.com/watch?v=LBgWsBkjsXQ", "case": "Indonesian talk",                  "ref_lang": "id"},
-  {"name": "slides",  "url": "https://www.youtube.com/watch?v=zjkBMFhNj_g", "case": "1 h static slides",                "ref_lang": null},
-  {"name": "podcast", "url": "https://www.youtube.com/watch?v=vif8NQcjVf0", "case": "2.4 h podcast",                    "ref_lang": "en"}
+ {
+  "name": "short",
+  "url": "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+  "case": "19 s, very short",
+  "ref_lang": "en"
+ },
+ {
+  "name": "messi",
+  "url": "https://www.youtube.com/watch?v=vzy-34XaV50",
+  "case": "visual-only, famous person",
+  "ref_lang": null
+ },
+ {
+  "name": "music",
+  "url": "https://www.youtube.com/watch?v=J55nQdll1ak",
+  "case": "static image, no speech",
+  "ref_lang": null,
+  "expect_no_speech": true
+ },
+ {
+  "name": "anim",
+  "url": "https://www.youtube.com/watch?v=aircAruvnKk",
+  "case": "animation + on-screen text",
+  "ref_lang": "en"
+ },
+ {
+  "name": "id",
+  "url": "https://www.youtube.com/watch?v=LBgWsBkjsXQ",
+  "case": "Indonesian talk",
+  "ref_lang": "id"
+ },
+ {
+  "name": "slides",
+  "url": "https://www.youtube.com/watch?v=zjkBMFhNj_g",
+  "case": "1 h static slides",
+  "ref_lang": null
+ },
+ {
+  "name": "podcast",
+  "url": "https://www.youtube.com/watch?v=vif8NQcjVf0",
+  "case": "2.4 h podcast",
+  "ref_lang": "en"
+ },
+ {
+  "name": "id_podcast",
+  "url": "https://www.youtube.com/watch?v=nwl-UlMw4d0",
+  "case": "51 min Indonesian casual podcast, 3 speakers, no chapters, no manual subtitles",
+  "compare_auto_lang": "id"
+ },
+ {
+  "name": "ted",
+  "url": "https://www.youtube.com/watch?v=iG9CE55wbtY",
+  "case": "20 min stage talk, audience laughter, 6 chapters",
+  "ref_lang": "en"
+ },
+ {
+  "name": "kurz",
+  "url": "https://www.youtube.com/watch?v=zQGOcOUBi6s",
+  "case": "8 min animation + music under narration",
+  "ref_lang": "en"
+ },
+ {
+  "name": "grey",
+  "url": "https://www.youtube.com/watch?v=rStL7niR7gs",
+  "case": "18 min fast narration over drawings",
+  "ref_lang": "en"
+ },
+ {
+  "name": "lecture",
+  "url": "https://www.youtube.com/watch?v=ZA-tUyM_y7s",
+  "case": "46 min blackboard lecture, room mic, 9 chapters",
+  "ref_lang": "en-j3PyPqV-e1s"
+ }
 ]
