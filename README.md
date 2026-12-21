@@ -33,6 +33,65 @@ URL ──► yt-dlp (≤720p, cached) ──┬──► OpenCV scene detection
 
 Visual and audio analysis run in parallel, so total time is about the slower of the two.
 
+### Architecture
+
+```mermaid
+flowchart TB
+    client["MCP client / agent<br/>(Claude Desktop, Claude Code, ...)"]
+    subgraph server["main.py: FastMCP server (stdio or HTTP) + FastAPI"]
+        t1["analyze_video_url"]
+        t2["get_transcript_range<br/>search_transcript"]
+        t3["extract_video_frames"]
+        t4["make_video_report"]
+        rep["/reports static files"]
+    end
+    client -- "tool calls" --> server
+
+    subgraph src["media_source.py"]
+        ytdlp["yt-dlp download (≤720p)"]
+        proxy["ffmpeg 240p scan proxy"]
+        subs["platform subtitles"]
+        cache[("media cache<br/>TTL + size cap")]
+        archive[("result archive<br/>(JSON per URL)")]
+    end
+
+    subgraph pipe["video_pipeline.py: analyze_video()"]
+        direction LR
+        subgraph vis["visual thread"]
+            scene["OpenCV scene detection<br/>+ periodic samples"]
+            ocr["RapidOCR<br/>(screen text)"]
+            cap["Florence-2-base<br/>(scene captions)"]
+            pick["frame picking<br/>(YuNet faces, sharpness, text)"]
+        end
+        subgraph aud["audio (main thread)"]
+            whisper["faster-whisper<br/>large-v3-turbo"]
+            diar["condense.diarize<br/>ECAPA + spectral clustering"]
+        end
+        merge["timeline merge<br/>(adegan, ucapan, gambar)"]
+    end
+
+    subgraph cond["condense.py"]
+        emb["multilingual-e5-small<br/>sentence embeddings"]
+        chap["chapters + MMR digest<br/>(long videos)"]
+        srch["hybrid search<br/>dense + keyword"]
+    end
+
+    t1 --> archive
+    archive -- "miss" --> ytdlp --> cache
+    ytdlp --> proxy --> scene --> ocr & cap & pick
+    ytdlp --> subs
+    subs -- "found" --> merge
+    subs -- "none" --> whisper --> diar --> merge
+    ocr & cap & pick --> merge
+    merge --> emb --> chap --> archive
+    t2 --> archive
+    t2 --> srch
+    t3 --> cache
+    t4 --> archive --> reportpy["report.py<br/>HTML recap"] --> rep
+```
+
+Stage results are cached (audio per URL, full result per URL and settings), so repeat calls and follow-up tools reuse the work instead of re-running the models.
+
 ## Requirements
 
 - Python 3.10+ (developed on 3.12)
@@ -58,6 +117,23 @@ Measured on Google Colab (Intel Xeon 2.2 GHz, 6 cores / 12 threads, 52 GB RAM, N
 - On CPU, image captioning and Whisper share the cores, so more than ~4 physical cores helps little.
 - With platform subtitles (default `USE_PLATFORM_SUBTITLES=1`) Whisper is skipped and most of the audio time disappears.
 - The first call loads the models (~10 s, ~30 s from a cold disk) and the first run downloads the weights.
+
+### Minimum and recommended hardware
+
+Estimated from the tiers above. The machines named are examples of each class, not tested devices: a laptop CPU at 15-28 W runs slower than the pinned Xeon threads, so expect the upper end of each time range or a bit more.
+
+| | Minimum | Recommended (CPU only) | Recommended (GPU) |
+|---|---|---|---|
+| CPU | 64-bit x86 or ARM, 2 cores / 4 threads (e.g. Intel Core i3-8130U, AMD Ryzen 3 3200U) | 4-8 cores (e.g. Intel Core i5-1135G7, AMD Ryzen 5 5600U, Apple M1) | any 4+ core CPU |
+| RAM | 8 GB | 16 GB | 16 GB |
+| GPU | none | none | NVIDIA with CUDA, 6 GB+ VRAM (e.g. RTX 3060, RTX 4060); 4 GB (GTX 1650) with `WHISPER_COMPUTE_TYPE=int8_float16` |
+| Disk | 8 GB free, SSD preferred | 10 GB free SSD | 15 GB free SSD (the CUDA build of PyTorch alone is ~4.5 GB) |
+| Settings | `WHISPER_MODEL=small`, threads = cores | `WHISPER_MODEL=large-v3-turbo`, threads = physical cores | defaults |
+| Time per 10 min of video | ~5-7 min | ~3-4.5 min | ~0.3-0.6 min |
+
+- Disk, measured on a CUDA install: Python packages 5.4 GB (PyTorch 4.4 GB; the CPU build is ~1 GB), model weights ~3 GB (Whisper large-v3-turbo ~1.6 GB, Florence-2-base ~0.5 GB, multilingual-e5-small ~0.5 GB, ECAPA and OCR <0.2 GB), and the download cache up to `MEDIA_CACHE_MAX_MB` (2 GB): ~11 GB in use, plus room for pip's download during install.
+- Apple Silicon and AMD GPUs run on the CPU path: faster-whisper has no Metal or ROCm backend.
+- Videos with platform subtitles skip Whisper, so even the minimum machine handles them in roughly the visual-scan time.
 
 ## Installation
 
