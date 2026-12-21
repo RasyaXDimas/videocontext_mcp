@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import bisect
 import difflib
+import hashlib
 import math
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -119,7 +120,10 @@ class ModelCache:
                 from faster_whisper import WhisperModel
 
                 self._whisper_models[cache_key] = WhisperModel(
-                    chosen_name, device=device, compute_type="float16" if device == "cuda" else "int8"
+                    chosen_name,
+                    device=device,
+                    compute_type=_env_str("WHISPER_COMPUTE_TYPE", "float16" if device == "cuda" else "int8"),
+                    cpu_threads=_env_int("WHISPER_CPU_THREADS", 0),  # 0 = CTranslate2 default
                 )
             return self._whisper_models[cache_key]
 
@@ -584,6 +588,8 @@ def extract_visual_context(
 
     # Caption every non-blank scene, text or not: on-screen text alone says nothing about what happens.
     t0 = time.perf_counter()
+    # Skipping frames that look like an already-captioned one was tried (eval/caption_dup_eval.py): the scan
+    # already drops near-duplicates, so it skipped 0/85 frames on two talks and lost 2/8 descriptions on a podcast.
     to_caption = [i for i, s in enumerate(scenes) if not s["blank"]]
     captions = dict(zip(to_caption, _caption_frames([scenes[i]["frame"] for i in to_caption])))
     _tick(timings, "caption", t0)
@@ -625,11 +631,18 @@ def extract_visual_context(
                 "base64": frame_to_compressed_base64(scenes[i]["frame"], max_width=img_width, quality=img_quality),
             }
         )
+    # One small frame per scene for make_video_report; archived, never sent to the agent.
+    thumb_w = _env_int("SCENE_THUMB_WIDTH", 480)
+    scene_images = [
+        {"detik": round(s["ts"], 1), "base64": frame_to_compressed_base64(s["frame"], max_width=thumb_w, quality=70)}
+        for s in scenes
+    ] if thumb_w > 0 else []
     _tick(timings, "kompres_gambar", t0)
     return {
         "durasi_detik": duration_sec,
         "kronologi_visual": visual_timeline,
         "lampiran_gambar": attached_images,
+        "gambar_adegan": scene_images,
         "teks_berulang": recurring_text,
         "waktu": timings,
     }
@@ -1054,6 +1067,7 @@ def analyze_video_file(
         "bab": (condensed or {}).get("bab"),
         "timeline": _build_timeline(scenes, [] if condensed else segments),
         "lampiran_gambar": visual_result["lampiran_gambar"],
+        "gambar_adegan": visual_result.get("gambar_adegan") or None,
         "kutipan_kunci": (condensed or {}).get("kutipan_kunci"),
         "waktu_proses_detik": processing_times,
         "transkrip_lengkap": [{"start": round(x["start"], 2), "end": round(x["end"], 2), "text": x["text"], **({"pembicara": x["pembicara"]} if x.get("pembicara") else {})} for x in segments],
@@ -1252,6 +1266,38 @@ def transcript_tool(url: str, start: float | None = None, end: float | None = No
         return {"query": query, "hasil": condense.search(sents, emb, query, top_k)}
     lo, hi = float(start or 0), float(end if end is not None else (start or 0) + 300)
     return {"waktu": f"{format_timestamp(lo)}-{format_timestamp(hi)}", "teks": condense.transcript_range(segments, lo, hi)}
+
+
+def report_dir() -> Path:
+    root = Path(os.getenv("REPORT_DIR") or Path(__file__).with_name(".cache") / "reports")
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def report_tool(url: str, chapters: list[dict[str, Any]] | None = None, refresh: bool = False) -> dict[str, Any]:
+    """Write the HTML recap for a video (analyzing it first if needed) and return where it is."""
+    import condense
+    import report
+
+    result = analyze_video_url(url, refresh=refresh)
+    if not result.get("gambar_adegan"):  # archived before scene images were kept
+        result = analyze_video_url(url, refresh=True)
+    meta = result.get("metadata", {})
+    # Same chapter cuts as the analysis, but a recap-sized excerpt budget (2-3 sentences a chapter).
+    bab = (condense.condense(
+        result.get("transkrip_lengkap") or [], float(meta.get("durasi_detik") or 0), meta.get("bab"),
+        budget_tokens=_env_int("REPORT_SUMMARY_TOKENS", 1500),
+    ) or {}).get("bab") or [{"mulai": 0.0}]
+    for c, extra in zip(bab, chapters or []):  # agent-written titles/summaries, matched by chapter order
+        c.update({k: v for k, v in extra.items() if k in ("judul", "ringkasan") and v})
+    name = hashlib.sha1(validate_video_url(url).encode("utf-8")).hexdigest()[:16] + ".html"
+    path = report_dir() / name
+    path.write_text(report.build(result, bab), encoding="utf-8")
+    return {
+        "file": str(path),
+        "http_path": "/reports/" + name,
+        "bab": [{"no": i + 1, "mulai": c.get("mulai", 0.0), "judul": c.get("judul", "")} for i, c in enumerate(bab)],
+    }
 
 
 def _log_timing(url: str, timings: dict[str, Any]) -> None:

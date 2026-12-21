@@ -216,16 +216,35 @@ def _line(s: dict[str, Any]) -> str:
 
 
 def transcript_range(segments: list[dict[str, Any]], start: float, end: float, max_chars: int = 24000) -> str:
-    lines = [_line(s) for s in segments if start <= s["start"] < end]
-    text = "\n".join(lines)
-    return text if len(text) <= max_chars else text[:max_chars] + "\n[... dipotong; perkecil rentang waktu]"
+    picked = [s for s in segments if start <= s["start"] < end]
+    out, size = [], 0
+    for s in picked:
+        line = _line(s)
+        if out and size + len(line) > max_chars:
+            # Cut on a line, and say exactly where to resume, so the agent can page instead of guessing.
+            return "\n".join(out) + f"\n[... dipotong; lanjutkan dengan start_sec={s['start']:.1f}]"
+        out.append(line)
+        size += len(line) + 1
+    return "\n".join(out)
+
+
+_WORD = re.compile(r"\w{3,}|\d+")
+
+
+def lexical(sents: list[dict[str, Any]], query: str) -> np.ndarray:
+    """Share of the query's words found in each sentence: catches exact names and numbers that a
+    small embedding model blurs."""
+    q = set(_WORD.findall(query.lower()))
+    if not q:
+        return np.zeros(len(sents))
+    return np.array([len(q & set(_WORD.findall(s["text"].lower()))) / len(q) for s in sents])
 
 
 def search(sents: list[dict[str, Any]], emb: np.ndarray, query: str, top_k: int = 6) -> list[str]:
     """Top-k passages (sentence + its neighbours) of `sentences(...)` with embeddings `emb`."""
     if not sents:
         return []
-    scores = emb @ embed([query], query=True)[0]
+    scores = emb @ embed([query], query=True)[0] + float(os.getenv("SEARCH_LEXICAL_WEIGHT", "0.1")) * lexical(sents, query)
     hits: list[str] = []
     taken: set[int] = set()
     for i in np.argsort(-scores):

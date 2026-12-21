@@ -14,6 +14,7 @@ from typing import Any
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 import uvicorn
 
@@ -36,6 +37,8 @@ from video_pipeline import (
     agent_view,
     analyze_video_url as run_video_pipeline,
     extract_frames_at_timestamps as run_extract_frames,
+    report_dir,
+    report_tool,
     transcript_tool,
 )
 
@@ -118,7 +121,8 @@ async def get_transcript_range(url: str, start_sec: float, end_sec: float) -> st
     Args:
         url: The same video URL given to analyze_video_url.
         start_sec: Start time in seconds (e.g. a chapter's 'mulai').
-        end_sec: End time in seconds. Keep ranges under ~20 minutes.
+        end_sec: End time in seconds. Long ranges are cut on a line and end with
+            '[... dipotong; lanjutkan dengan start_sec=X]': call again from X to read on.
     """
     result = await asyncio.to_thread(transcript_tool, url, start=start_sec, end=end_sec)
     return json.dumps(result, ensure_ascii=False, indent=1)
@@ -126,7 +130,7 @@ async def get_transcript_range(url: str, start_sec: float, end_sec: float) -> st
 
 @mcp.tool()
 async def search_transcript(url: str, query: str, top_k: int = 6) -> str:
-    """Semantic search over the full transcript of a video already analyzed with analyze_video_url.
+    """Semantic + keyword search over the full transcript of a video already analyzed with analyze_video_url.
     Returns the best-matching passages with timestamps (any language). Use it before concluding that
     something was not said in a long video.
 
@@ -167,6 +171,26 @@ async def extract_video_frames(
         "waktu_proses_detik": result.get("waktu_proses_detik", {}),
     }
     return _build_contents(summary_payload, frames)
+
+
+@mcp.tool()
+async def make_video_report(url: str, chapters: list[dict[str, str]] | None = None, refresh: bool = False) -> str:
+    """Write a minimal, self-contained HTML recap of a video for a human reader: each chapter with
+    its summary, a collage of its scenes (click a frame for its on-screen text, visual description
+    and the speech during it), and the full transcript with minute timestamps, to the end of the
+    video. Print it from a browser to get a PDF. Analyzes the video first if it is not archived.
+
+    Returns the file path, the HTTP path (in HTTP mode) and the chapter list. Without `chapters`,
+    each chapter shows verbatim key sentences. For a better recap, call again with `chapters`:
+    one {"judul": title, "ringkasan": your summary} per chapter, in the returned order.
+
+    Args:
+        url: Video URL (the same one given to analyze_video_url).
+        chapters: Optional titles and summaries you wrote, one per chapter, in order.
+        refresh: True = re-analyze the video instead of using the archive.
+    """
+    result = await asyncio.to_thread(report_tool, url, chapters=chapters, refresh=refresh)
+    return json.dumps(result, ensure_ascii=False, indent=1)
 
 
 class AnalyzeRequest(BaseModel):
@@ -267,6 +291,7 @@ def create_http_app() -> FastAPI:
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"Failed to extract frames: {exc}") from exc
 
+    fastapi_app.mount("/reports", StaticFiles(directory=report_dir()), name="reports")
     # Mount last so FastAPI routes (/health, /api/analyze, /docs) keep priority.
     fastapi_app.mount("/", mcp_app)
     return fastapi_app

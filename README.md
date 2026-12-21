@@ -17,6 +17,7 @@ Everything runs locally. No API keys, no cloud calls besides downloading the vid
 - **Robust language detection**: when audio language ID is unsure, the title, description, and OCR text break the tie.
 - **Hallucination filtering**: drops non-speech / low-confidence / looping Whisper segments and reports transcript reliability.
 - **Zoom in later**: `extract_video_frames` grabs sharp frames at any second, reusing the cached download.
+- **Recap for people**: `make_video_report` writes one minimal HTML page per video: chapters with a short summary, a collage of each chapter's scenes (click a frame for its on-screen text, description and speech, step through to the end), and the full transcript with minute timestamps. Print it from a browser for a PDF.
 - **Long videos stay small**: past ~30 min of speech the transcript becomes chapters (platform chapters, or embedding-based topic segmentation) with verbatim key sentences picked by MMR, speaker labels (ECAPA x-vectors + spectral clustering, cut at word level) and key quotes: a 2.4 h podcast drops from ~39k to ~10k text tokens. `get_transcript_range` and `search_transcript` fetch the exact words on demand; with them an agent answered 30/30 test questions at ~1 call per question.
 - **Fast scan**: long videos are scanned on a 240p copy; only the chosen scenes are read at 720p (2.4 h podcast: 712 s -> 280 s on a T4).
 - **Fast repeats**: downloads are cached (TTL + size cap); analysis results are archived permanently, so repeat calls return instantly, even after the link dies.
@@ -37,6 +38,26 @@ Visual and audio analysis run in parallel, so total time is about the slower of 
 - Python 3.10+ (developed on 3.12)
 - [FFmpeg](https://ffmpeg.org/download.html) on `PATH` (yt-dlp needs it to merge video and audio)
 - Optional: an NVIDIA GPU with CUDA 12. Works on CPU, but much slower.
+
+### Hardware requirements
+
+Measured on Google Colab (Intel Xeon 2.2 GHz, 6 cores / 12 threads, 52 GB RAM, NVIDIA L4) on an 8-minute and a 20-minute English video, with Whisper forced (no platform subtitles). CPU tiers pin the process to N threads to emulate a smaller CPU: that matches the core count, not a laptop's clock or thermals, so treat the times as a guide. RAM and VRAM are measured peaks. Full method and raw numbers: [`docs/research/hardware-benchmark-2026-12-21.md`](docs/research/hardware-benchmark-2026-12-21.md).
+
+| Tier | Hardware | Settings | Peak RAM | Peak VRAM | Time per 10 min of video | WER* |
+|---|---|---|---|---|---|---|
+| Fast | NVIDIA GPU, 6 GB+ VRAM | `WHISPER_MODEL=large-v3-turbo` | ~4.5 GB | ~4.5 GB | ~0.3-0.6 min | 6.6 % |
+| Fast, low VRAM | NVIDIA GPU, 4-6 GB VRAM | + `WHISPER_COMPUTE_TYPE=int8_float16` | ~3.7 GB | ~4.0 GB | ~0.3-0.4 min | 6.6 % |
+| Best CPU accuracy | 8 threads, 8 GB RAM | `WHISPER_MODEL=large-v3-turbo`, `WHISPER_CPU_THREADS=8`, `OCR_CPU_THREADS=8` | ~5.7 GB | - | ~3.5-4.5 min | 6.4 % |
+| CPU balanced | 4 threads, 8 GB RAM | `WHISPER_MODEL=small`, threads = 4 | ~4.5 GB | - | ~3-4.5 min | 9.3 % |
+| CPU fastest | 4 threads, 8 GB RAM | `WHISPER_MODEL=base`, threads = 4 | ~4.4 GB | - | ~2.5-3.7 min | 10.8 % |
+| Minimum | 2 threads, 8 GB RAM | `WHISPER_MODEL=small`, threads = 2 | ~4.6 GB | - | ~5-6.5 min | 9.3 % |
+
+\*Word error rate on a 20-minute talk against its manual subtitles. Music under the voice costs every tier about 17 %.
+
+- 8 GB of RAM is enough; 16 GB is comfortable. 4 GB machines were not tested. CPU-only is 8-15x slower than a GPU; set `CUDA_VISIBLE_DEVICES=` to force CPU.
+- On CPU, image captioning and Whisper share the cores, so more than ~4 physical cores helps little.
+- With platform subtitles (default `USE_PLATFORM_SUBTITLES=1`) Whisper is skipped and most of the audio time disappears.
+- The first call loads the models (~10 s, ~30 s from a cold disk) and the first run downloads the weights.
 
 ## Installation
 
@@ -160,9 +181,13 @@ Returns a JSON summary followed by labelled keyframe images. Output keys are in 
 
 Use it to read chart numbers, code, or slides between the keyframes.
 
+### `make_video_report`
+
+`make_video_report(url, chapters=None, refresh=False)` analyzes the video if needed and writes a self-contained HTML recap (`.cache/reports/<id>.html`, or `REPORT_DIR`; served at `/reports/<id>.html` in HTTP mode). Without `chapters` each chapter shows 2-3 verbatim key sentences (`REPORT_SUMMARY_TOKENS`, default 1500 in total); pass one `{"judul": ..., "ringkasan": ...}` per returned chapter to use titles and summaries the agent wrote. Each scene keeps a 480 px frame in the archive for this (`SCENE_THUMB_WIDTH`, 0 = off).
+
 ### `get_transcript_range` / `search_transcript`
 
-For a video already analyzed: `get_transcript_range(url, start_sec, end_sec)` returns the verbatim lines of a time range (e.g. a chapter); `search_transcript(url, query, top_k=6)` returns the best-matching passages (multilingual embeddings).
+For a video already analyzed: `get_transcript_range(url, start_sec, end_sec)` returns the verbatim lines of a time range (e.g. a chapter); `search_transcript(url, query, top_k=6)` returns the best-matching passages (multilingual embeddings plus a small keyword-overlap boost, `SEARCH_LEXICAL_WEIGHT`, default 0.1: exact names and numbers rank first). Long ranges are cut on a line and say which `start_sec` to call next.
 
 ## Configuration
 
@@ -171,6 +196,8 @@ All settings are optional; see [`.env.example`](.env.example) for the full list.
 | Variable | Default | Description |
 |---|---|---|
 | `WHISPER_MODEL` | `small` | faster-whisper model (`small`, `medium`, `large-v3`, `turbo`, ...) |
+| `WHISPER_COMPUTE_TYPE` / `WHISPER_CPU_THREADS` | `float16` (GPU), `int8` (CPU) / `0` (library default) | Whisper precision (`int8_float16` saves ~0.6 GB VRAM at the same WER) and CPU threads |
+| `OCR_CPU_THREADS` | `6` | OCR threads on CPU |
 | `WHISPER_BATCH_SIZE` | `16` (GPU) | Batched decoding; lower to `8` if VRAM is tight, `0` = sequential |
 | `USE_PLATFORM_SUBTITLES` | `1` | Use platform subtitles when available and skip Whisper |
 | `OCR_MIN_CONFIDENCE` | `0.7` | Drop OCR text below this confidence |

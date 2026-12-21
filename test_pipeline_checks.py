@@ -124,3 +124,26 @@ _out = cd.split_by_speaker(_seg, [(0.0, 3.5, "S1"), (3.5, 6.0, "S2")])
 assert [(o["text"], o["pembicara"], o["start"]) for o in _out] == [("halo apa kabar", "S1", 0.0), ("baik", "S2", 4.0)], _out
 assert "words" not in _out[0]
 print("checks ok")
+
+# video recap: scenes and transcript land in the right chapter, text is escaped
+import report
+res = {"metadata": {"judul": "T <x>", "durasi_detik": 130, "url": "https://e.x/v"},
+       "timeline": [{"waktu": "00:00", "detik": 0.0, "teks_layar": "Slide A"}, {"waktu": "01:10", "detik": 70.0, "deskripsi_visual": "a man"}],
+       "gambar_adegan": [{"detik": 0.0, "base64": "data:image/jpeg;base64,AA"}, {"detik": 70.0, "base64": "data:image/jpeg;base64,BB"}],
+       "transkrip_lengkap": [{"start": 5, "end": 8, "text": "halo </script>"}, {"start": 75, "end": 80, "text": "dua", "pembicara": "S2"}]}
+page = report.build(res, [{"mulai": 0, "judul": "Pembuka", "ringkasan": "r1"}, {"mulai": 60, "inti": ["[01:15] dua"]}])
+bab1, bab2 = page.split('id="bab2"')
+assert "T &lt;x&gt;" in page and page.count("<button data-i=") == 2 and 'href="#bab2"' in page
+assert "base64,AA" in bab1 and "base64,BB" in bab2 and "halo &lt;/script&gt;" in bab1 and ">S2</b>dua" in bab2
+assert page.count("</script>") == 2 and "Akhir video · 02:10" in page
+print("report ok")
+
+segs = [{"start": float(i), "end": i + 1.0, "text": f"kalimat nomor {i} " + "x" * 40} for i in range(100)]
+page1 = cd.transcript_range(segs, 0, 100, max_chars=600)
+nxt = float(page1.rsplit("start_sec=", 1)[1].rstrip("]"))
+page2 = cd.transcript_range(segs, nxt, 100, max_chars=600)
+assert len(page1) < 700 and f"nomor {int(nxt) - 1} " in page1 and f"nomor {int(nxt)} " in page2.split("\n")[0]
+assert cd.transcript_range(segs, 0, 3).count("\n") == 2  # short range: no cut marker
+lx = cd.lexical([{"text": "Dokter Tirta lulus 2012"}, {"text": "dia dokter juga"}], "kapan Tirta lulus?")
+assert lx[0] > lx[1] and lx[1] == 0
+print("range/lexical ok")
