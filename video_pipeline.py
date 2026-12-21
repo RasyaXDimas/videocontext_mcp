@@ -5,6 +5,7 @@ from __future__ import annotations
 import bisect
 import difflib
 import hashlib
+import json
 import math
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -20,13 +21,15 @@ import torch
 from dotenv import load_dotenv
 from PIL import Image
 
-from media_source import fetch_subtitles, get_media, get_scan_proxy, load_result, save_result, source_metadata
+from media_source import (
+    cut_clip, fetch_subtitles, get_media, get_scan_proxy, is_local, load_result, local_subtitles,
+    normalize_source, save_result, source_metadata,
+)
 from utils import (
     clean_text,
     format_timestamp,
     frame_to_compressed_base64,
     get_device,
-    validate_video_url,
 )
 
 load_dotenv(Path(__file__).with_name(".env"))
@@ -427,6 +430,7 @@ def extract_visual_context(
     max_width: int | None = None,
     jpeg_quality: int | None = None,
     proxy_path: str | None = None,
+    time_offset: float = 0.0,
 ) -> dict[str, Any]:
     """Detect keyframes via scene cuts + periodic sampling + final frame + text density, then caption & compress.
 
@@ -576,7 +580,7 @@ def extract_visual_context(
     scenes = []
     for ts, _diff, text_score, frame_bgr, gray, _opening in kept_scenes:
         blank, sharp, faces = _frame_quality(frame_bgr)
-        scenes.append({"ts": ts, "frame": frame_bgr, "gray": gray, "text_score": text_score, "blank": blank, "sharp": sharp, "faces": faces})
+        scenes.append({"ts": ts + time_offset, "frame": frame_bgr, "gray": gray, "text_score": text_score, "blank": blank, "sharp": sharp, "faces": faces})
 
     # OCR every scene first so text recurring on most of them (logo, ad boards, footer) is dropped once.
     t0 = time.perf_counter()
@@ -942,8 +946,12 @@ def analyze_video_file(
     subtitles: dict[str, Any] | None = None,
     proxy_path: str | None = None,
     audio_cache_key: str | None = None,
+    time_offset: float = 0.0,
 ) -> dict[str, Any]:
     """Visual scenes (OCR + captions) and speech, merged into one timeline.
+
+    time_offset: video_path is a clip that starts this many seconds into the source; every time in
+    the result is shifted to source time.
 
     Visual analysis runs in a worker thread while Whisper runs here (B2: total time ~= the slower
     of the two). Platform subtitles, when given, replace Whisper entirely.
@@ -973,6 +981,7 @@ def analyze_video_file(
             max_width=max_width,
             jpeg_quality=jpeg_quality,
             proxy_path=proxy_path,
+            time_offset=time_offset,
         )
 
         def context_text() -> str:
@@ -1028,10 +1037,11 @@ def analyze_video_file(
     segments = audio_result.get("segments") or []
     condensed = None
     mode = os.getenv("CONDENSE", "auto").strip().lower()
-    if mode == "1" or (mode == "auto" and len(_segments_text(segments)) / 4 > _env_int("CONDENSE_MIN_TOKENS", 6000)):
+    speakers = None
+    do_condense = mode == "1" or (mode == "auto" and len(_segments_text(segments)) / 4 > _env_int("CONDENSE_MIN_TOKENS", 6000))
+    if do_condense:
         import condense
 
-        speakers = None
         if os.getenv("DIARIZE", "1").strip() != "0" and segments:
             t0 = time.perf_counter()
             try:
@@ -1045,8 +1055,11 @@ def analyze_video_file(
             except Exception as exc:  # diarization is a bonus, never fail the analysis
                 speakers = {"error": f"{type(exc).__name__}: {str(exc)[:120]}"}
             _tick(processing_times, "diarisasi", t0)
+    if time_offset:  # diarization above read the clip's own audio, so shift only now
+        segments = [{**{k: v for k, v in s.items() if k != "words"}, "start": s["start"] + time_offset, "end": s["end"] + time_offset} for s in segments]
+    if do_condense:
         t0 = time.perf_counter()
-        condensed = condense.condense(segments, duration_seconds, meta.get("bab"))
+        condensed = condense.condense(segments, duration_seconds + time_offset, meta.get("bab"), origin=time_offset)
         _tick(processing_times, "ringkas_transkrip", t0)
 
     sources = {"subtitle_manual": "subtitle platform (manual)", "subtitle_auto": "subtitle otomatis platform"}
@@ -1082,6 +1095,62 @@ AGENT_KEYS = ("metadata", "audio_info", "catatan_untuk_agent", "bab", "timeline"
 
 def agent_view(result: dict[str, Any]) -> dict[str, Any]:
     return {k: result[k] for k in AGENT_KEYS if k in result}
+
+
+def _image_tokens(uri: str) -> int:
+    """Claude's image cost: width * height / 750 after scaling the long side to <= 1568 px."""
+    import base64
+    import io
+
+    w, h = Image.open(io.BytesIO(base64.b64decode(uri.split(",", 1)[-1]))).size
+    s = min(1.0, 1568 / max(w, h))
+    return math.ceil(w * s * h * s / 750)
+
+
+def fit_to_budget(view: dict[str, Any], images: list[dict[str, Any]], budget: int) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Trim the reply (text + images) to about `budget` tokens, cheapest losses first: detail frames,
+    then contact sheets, then long speech, then every other scene, then chapter excerpts and quotes.
+    The archive keeps everything; the trimmed parts stay reachable through the other tools."""
+    import copy
+
+    view, kept = copy.deepcopy(view), [(img, _image_tokens(img.get("base64", ""))) for img in images]
+    dropped: list[str] = []
+
+    def total() -> int:  # ~3 chars per token: JSON punctuation and Indonesian run denser than English prose
+        return len(json.dumps(view, ensure_ascii=False)) // 3 + sum(t for _, t in kept)
+
+    for kind, label in (("frame", "frame detail"), ("contact_sheet", "contact sheet")):
+        while total() > budget and any(i.get("jenis", "frame") == kind for i, _ in kept):
+            idx = max(k for k, (i, _) in enumerate(kept) if i.get("jenis", "frame") == kind)
+            img = kept.pop(idx)[0]
+            dropped.append(f"{label} {img.get('waktu', '')}")
+            for scene in view.get("timeline", []):
+                if kind == "frame" and scene.get("detik") == img.get("detik"):
+                    scene["gambar_terlampir"] = False
+    timeline = view.get("timeline") or []
+    if total() > budget and any(len(s.get("ucapan", "")) > 300 for s in timeline):
+        for s in timeline:
+            if len(s.get("ucapan", "")) > 300:
+                s["ucapan"] = s["ucapan"][:300] + " ..."
+        dropped.append("ucapan dipotong 300 huruf per adegan")
+    while total() > budget and len(view.get("timeline") or []) > 4:
+        view["timeline"] = view["timeline"][::2]
+        dropped.append(f"timeline dijarangkan ke {len(view['timeline'])} adegan")
+    if total() > budget and view.get("kutipan_kunci"):
+        view.pop("kutipan_kunci")
+        dropped.append("kutipan_kunci")
+    if total() > budget and view.get("bab"):
+        for c in view["bab"]:
+            c["inti"] = c.get("inti", [])[:2]
+        dropped.append("inti bab dipotong ke 2 kalimat")
+    view["anggaran_token"] = {"batas": budget, "perkiraan": total(), "dipangkas": dropped}
+    if dropped:
+        view.setdefault("catatan_untuk_agent", []).append(
+            "Jawaban dipangkas agar muat token_budget (lihat anggaran_token.dipangkas). Detail tetap bisa diambil: "
+            "extract_video_frames untuk gambar, get_transcript_range / search_transcript untuk ucapan, "
+            "atau analyze_video_url dengan start_sec/end_sec untuk satu bagian."
+        )
+    return view, [img for img, _ in kept]
 
 
 def _subtitle_audio_result(subs: dict[str, Any]) -> dict[str, Any]:
@@ -1155,6 +1224,24 @@ def _spoken_language(media_path: str, model_name: str | None = None) -> str | No
     return lang if prob >= _env_float("WHISPER_LANG_CONFIDENCE", 0.8) else None
 
 
+def _probe_duration(path: str) -> float:
+    cap = cv2.VideoCapture(path)
+    try:
+        fps = cap.get(cv2.CAP_PROP_FPS) or 0
+        frames = cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0
+        return float(frames / fps) if fps > 0 and not math.isnan(fps) and frames > 0 else 0.0
+    finally:
+        cap.release()
+
+
+def _load_sidecar(path: Path | None, key: str) -> dict[str, Any] | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8")) if path and path.exists() else None
+    except (OSError, ValueError):
+        return None
+    return data["result"] if data and data.get("key") == key else None
+
+
 def analyze_video_url(
     url: str,
     whisper_model: str | None = None,
@@ -1168,18 +1255,31 @@ def analyze_video_url(
     max_base64_frames: int | None = None,
     max_width: int | None = None,
     jpeg_quality: int | None = None,
+    start_sec: float | None = None,
+    end_sec: float | None = None,
     refresh: bool = False,
 ) -> dict[str, Any]:
-    """Analyze a video URL. Results are archived on disk permanently (small: JSON + keyframes),
-    so repeat calls, new sessions, server restarts, and even dead links get the result back
-    instantly without the (large, short-lived) video file. refresh=True forces a re-analysis.
+    """Analyze a video URL or local video file, whole or only [start_sec, end_sec). Results are
+    archived on disk permanently (small: JSON + keyframes), so repeat calls, new sessions, server
+    restarts, and even dead links get the result back instantly without the (large, short-lived)
+    video file. refresh=True forces a re-analysis.
     """
-    valid_url = validate_video_url(url)
-    params = {k: v for k, v in locals().items() if k not in ("url", "valid_url", "refresh")}
-    key = valid_url + "|" + repr(sorted(params.items()))
+    source = normalize_source(url)
+    local = is_local(source)
+    # Range params join the key only when set, so archives made before they existed still match.
+    params = {
+        k: v for k, v in locals().items()
+        if k not in ("url", "source", "local", "refresh") and not (k in ("start_sec", "end_sec") and v is None)
+    }
+    stamp = ""
+    if local:  # a file edited in place must not answer from its old archive
+        st = os.stat(source)
+        stamp = f"|{st.st_size}|{int(st.st_mtime)}"
+    key = source + stamp + "|" + repr(sorted(params.items()))
+    sidecar = Path(source + ".videocontext.json") if local and os.getenv("LOCAL_SIDECAR", "0") == "1" else None
     t_total = time.perf_counter()
     if not refresh:
-        archived = load_result(key)
+        archived = load_result(key) or _load_sidecar(sidecar, key)
         if archived is not None:
             original = archived.get("waktu_proses_detik")
             archived["waktu_proses_detik"] = {
@@ -1187,34 +1287,59 @@ def analyze_video_url(
                 "total": round(time.perf_counter() - t_total, 3),
                 "analisis_asli": original,
             }
-            _log_timing(valid_url, archived["waktu_proses_detik"])
+            _log_timing(source, archived["waktu_proses_detik"])
             return archived
 
     pre_timings: dict[str, Any] = {}
     t0 = time.perf_counter()
-    video_path, info = get_media(valid_url, _env_int("MAX_VIDEO_HEIGHT", 720))
+    video_path, info = get_media(source, _env_int("MAX_VIDEO_HEIGHT", 720))
     _tick(pre_timings, "unduh_video", t0)
     pre_timings["video_dari_cache"] = bool(info.get("_dari_cache"))
+    duration = float(info.get("duration") or 0) or _probe_duration(video_path)
+
+    ranged = start_sec is not None or end_sec is not None
+    lo, hi = 0.0, duration
+    if ranged:
+        lo = max(0.0, float(start_sec or 0))
+        hi = float(end_sec) if end_sec is not None else duration
+        if duration > 0:
+            hi = min(hi, duration)
+        if hi - lo < 1:
+            raise ValueError(f"Empty range: start_sec={start_sec}, end_sec={end_sec}, video length {duration:.0f} s.")
+        t0 = time.perf_counter()
+        video_path, lo = cut_clip(video_path, lo, hi)  # lo moves back to a keyframe (no re-encode)
+        _tick(pre_timings, "potong_rentang", t0)
+
     t0 = time.perf_counter()
-    subtitles = fetch_subtitles(info, language=language, task=task)
-    use_subs = os.getenv("USE_PLATFORM_SUBTITLES", "1").strip() != "0"
-    if use_subs and subtitles is None and not language and not info.get("language") and (
-        info.get("subtitles") or info.get("automatic_captions")
-    ):
-        # Platform didn't say which language is spoken: ask Whisper (one ~1 s LID pass), retry.
-        spoken = _spoken_language(video_path, whisper_model)
-        if spoken:
-            subtitles = fetch_subtitles(info, language=spoken, task=task)
+    if local:
+        subtitles = local_subtitles(source) if os.getenv("USE_PLATFORM_SUBTITLES", "1").strip() != "0" else None
+        if subtitles:
+            subtitles["lang"] = language
+    else:
+        subtitles = fetch_subtitles(info, language=language, task=task)
+        use_subs = os.getenv("USE_PLATFORM_SUBTITLES", "1").strip() != "0"
+        if use_subs and subtitles is None and not language and not info.get("language") and (
+            info.get("subtitles") or info.get("automatic_captions")
+        ):
+            # Platform didn't say which language is spoken: ask Whisper (one ~1 s LID pass), retry.
+            spoken = _spoken_language(video_path, whisper_model)
+            if spoken:
+                subtitles = fetch_subtitles(info, language=spoken, task=task)
+    if ranged and subtitles:  # clip time: analyze_video_file shifts everything back by lo
+        subtitles = {**subtitles, "segments": [
+            {**s, "start": s["start"] - lo, "end": min(s["end"], hi) - lo} for s in subtitles["segments"] if lo <= s["start"] < hi
+        ]}
     _tick(pre_timings, "cari_subtitle", t0)
     proxy = None
     proxy_h = _env_int("SCAN_PROXY_HEIGHT", 240)
-    if proxy_h > 0 and float(info.get("duration") or 0) >= _env_float("SCAN_PROXY_MIN_SEC", 300):
+    if not local and not ranged and proxy_h > 0 and duration >= _env_float("SCAN_PROXY_MIN_SEC", 300):
         t0 = time.perf_counter()
-        proxy = get_scan_proxy(valid_url, proxy_h)
+        proxy = get_scan_proxy(source, proxy_h)
         _tick(pre_timings, "unduh_proxy_scan", t0)
+    range_tag = f"|{lo:.1f}-{hi:.1f}" if ranged else ""
     result = analyze_video_file(
         video_path=video_path,
-        source_url=valid_url,
+        source_url=source,
         whisper_model=whisper_model,
         language=language,
         task=task,
@@ -1226,14 +1351,23 @@ def analyze_video_url(
         max_base64_frames=max_base64_frames,
         max_width=max_width,
         jpeg_quality=jpeg_quality,
-        duration_hint=info.get("duration"),
+        duration_hint=(hi - lo) if ranged else (duration or None),
         source_metadata=source_metadata(info),
         subtitles=subtitles,
         proxy_path=proxy,
         # The archive key holds every param, so changing only max_scenes used to re-run Whisper.
-        audio_cache_key="audio|" + valid_url + "|" + repr((whisper_model or _env_str("WHISPER_MODEL", "base"), language, task)),
+        audio_cache_key="audio|" + source + stamp + range_tag + "|" + repr((whisper_model or _env_str("WHISPER_MODEL", "base"), language, task)),
+        time_offset=lo,
     )
-    result["metadata"]["dianalisis_pada"] = time.strftime("%Y-%m-%d %H:%M")
+    meta = result["metadata"]
+    meta["dianalisis_pada"] = time.strftime("%Y-%m-%d %H:%M")
+    if ranged:
+        meta["durasi_detik"] = int(round(duration)) or meta.get("durasi_detik")
+        meta["rentang"] = {"mulai": round(lo, 1), "selesai": round(hi, 1), "waktu": f"{format_timestamp(lo)}-{format_timestamp(hi)}"}
+        result["catatan_untuk_agent"].insert(0, (
+            f"Hanya rentang {meta['rentang']['waktu']} yang dianalisis (semua waktu tetap waktu asli video). "
+            "Untuk bagian lain panggil lagi dengan start_sec/end_sec lain, atau tanpa keduanya untuk seluruh video."
+        ))
     result["waktu_proses_detik"] = {
         "sumber": "analisis baru",
         "total": round(time.perf_counter() - t_total, 2),
@@ -1241,8 +1375,17 @@ def analyze_video_url(
         **result.get("waktu_proses_detik", {}),
     }
     save_result(key, result)
-    save_result("transcript|" + valid_url, {"segmen": result.get("transkrip_lengkap", [])})
-    _log_timing(valid_url, result["waktu_proses_detik"])
+    if sidecar:
+        try:
+            sidecar.write_text(json.dumps({"key": key, "result": result}, ensure_ascii=False), encoding="utf-8")
+        except OSError:
+            pass  # read-only folder: the archive above still has it
+    segments = result.get("transkrip_lengkap", [])
+    if ranged:  # merge into what other ranges / a full run already stored
+        old = (load_result("transcript|" + source) or {}).get("segmen") or []
+        segments = sorted([s for s in old if not lo <= s["start"] < hi] + segments, key=lambda s: s["start"])
+    save_result("transcript|" + source, {"segmen": segments})
+    _log_timing(source, result["waktu_proses_detik"])
     return result
 
 
@@ -1253,10 +1396,10 @@ def transcript_tool(url: str, start: float | None = None, end: float | None = No
     """Full transcript access for an analyzed video: a time range, or a semantic search."""
     import condense
 
-    valid_url = validate_video_url(url)
+    valid_url = normalize_source(url)
     stored = load_result("transcript|" + valid_url)
     if not stored or not stored.get("segmen"):
-        return {"error": "Transkrip belum ada: panggil analyze_video_url untuk URL ini dulu."}
+        return {"error": "Transkrip belum ada: panggil analyze_video_url untuk video ini dulu."}
     segments = stored["segmen"]
     if query:
         if valid_url not in _TRANSCRIPT_INDEX:  # ponytail: unbounded per-process cache, fine for a few videos
@@ -1290,7 +1433,7 @@ def report_tool(url: str, chapters: list[dict[str, Any]] | None = None, refresh:
     ) or {}).get("bab") or [{"mulai": 0.0}]
     for c, extra in zip(bab, chapters or []):  # agent-written titles/summaries, matched by chapter order
         c.update({k: v for k, v in extra.items() if k in ("judul", "ringkasan") and v})
-    name = hashlib.sha1(validate_video_url(url).encode("utf-8")).hexdigest()[:16] + ".html"
+    name = hashlib.sha1(normalize_source(url).encode("utf-8")).hexdigest()[:16] + ".html"
     path = report_dir() / name
     path.write_text(report.build(result, bab), encoding="utf-8")
     return {
@@ -1310,17 +1453,24 @@ def _log_timing(url: str, timings: dict[str, Any]) -> None:
 
 def extract_frames_at_timestamps(
     url: str,
-    timestamps: list[float],
+    timestamps: list[float] | None = None,
     max_width: int = 960,
     jpeg_quality: int = 80,
+    start_sec: float | None = None,
+    end_sec: float | None = None,
+    count: int = 6,
 ) -> dict[str, Any]:
-    """Download video from URL and extract sharp frames at specific timestamps (seconds)."""
-    valid_url = validate_video_url(url)
+    """Sharp frames at given timestamps (seconds), or `count` evenly spaced frames across
+    [start_sec, end_sec] (a burst, for motion or fast scrolling), from a URL or local file."""
+    valid_url = normalize_source(url)
+    if not timestamps and start_sec is not None and end_sec is not None and end_sec > start_sec:
+        n = max(2, min(10, int(count)))
+        timestamps = [start_sec + (end_sec - start_sec) * i / (n - 1) for i in range(n)]
     if not timestamps:
-        raise ValueError("The timestamps list must not be empty.")
+        raise ValueError("Give timestamps, or start_sec < end_sec for a burst.")
 
     clean_ts: list[float] = []
-    for ts in sorted({round(max(0.0, float(t)), 1) for t in timestamps}):
+    for ts in sorted({round(max(0.0, float(t)), 2) for t in timestamps}):
         clean_ts.append(ts)
         if len(clean_ts) >= 10:
             break

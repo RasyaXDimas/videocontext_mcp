@@ -12,13 +12,15 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
+from urllib.request import url2pathname
 
 import yt_dlp
 
-from utils import clean_text
+from utils import clean_text, validate_video_url
 
 VIDEO_EXTENSIONS = (".mp4", ".webm", ".mkv", ".mov", ".avi")
+LOCAL_VIDEO_EXTENSIONS = VIDEO_EXTENSIONS + (".m4v", ".flv", ".wmv", ".mpg", ".mpeg", ".ts", ".3gp")
 # Only what the pipeline reads; the full yt-dlp info (all formats/caption languages) is huge.
 _INFO_KEYS = (
     "title", "description", "uploader", "channel", "uploader_id", "extractor_key", "extractor",
@@ -169,12 +171,66 @@ def get_scan_proxy(url: str, height: int = 240) -> str | None:
         return str(found[0]) if found else None
 
 
+def _local_allowed(path: Path) -> bool:
+    """LOCAL_VIDEO_DIRS (os.pathsep list) limits local files to those folders. Unset: any file in
+    stdio mode (the server runs as the user), none in HTTP mode (anyone who can reach the port
+    would otherwise read the server's disk)."""
+    roots = [Path(p).expanduser().resolve() for p in (os.getenv("LOCAL_VIDEO_DIRS") or "").split(os.pathsep) if p.strip()]
+    if not roots:
+        return os.getenv("VIDEOCTX_HTTP_MODE") != "1"
+    return any(path == r or r in path.parents for r in roots)
+
+
+def normalize_source(src: str) -> str:
+    """An http(s) URL as is, or a local video file as its absolute path. A local folder holding
+    one video means that video; with several, the error lists them so the agent can pick one."""
+    cleaned = (src or "").strip().strip('"')
+    if re.match(r"^https?://", cleaned, re.I):
+        return validate_video_url(cleaned)
+    if cleaned.lower().startswith("file://"):
+        cleaned = url2pathname(urlparse(cleaned).path)
+    path = Path(cleaned).expanduser()
+    if not cleaned or not path.is_absolute() or not path.exists():
+        raise ValueError(f"Not a video URL or an existing absolute file path: {src!r}")
+    path = path.resolve()
+    if not _local_allowed(path):
+        raise ValueError(f"Local file outside LOCAL_VIDEO_DIRS (or local files are off in HTTP mode): {src!r}")
+    if path.is_dir():
+        videos = sorted(p for p in path.iterdir() if p.suffix.lower() in LOCAL_VIDEO_EXTENSIONS)
+        if len(videos) != 1:
+            names = ", ".join(p.name for p in videos[:30]) or "none"
+            raise ValueError(f"Folder has {len(videos)} videos; pass one file path. Videos: {names}")
+        path = videos[0]
+    if path.suffix.lower() not in LOCAL_VIDEO_EXTENSIONS:
+        raise ValueError(f"Not a supported video file ({', '.join(LOCAL_VIDEO_EXTENSIONS)}): {src!r}")
+    return str(path)
+
+
+def is_local(source: str) -> bool:
+    return not re.match(r"^https?://", source, re.I)
+
+
+def local_subtitles(path: str) -> dict[str, Any] | None:
+    """A .srt/.vtt next to the video with the same name (e.g. talk.mp4 + talk.srt), used like
+    manual platform subtitles so Whisper is skipped."""
+    for ext in ("srt", "vtt"):
+        sub = Path(path).with_suffix("." + ext)
+        if sub.exists():
+            segments = parse_subtitles(sub.read_text(encoding="utf-8", errors="replace"), ext)
+            if segments:
+                return {"segments": segments, "kind": "manual", "lang": None}
+    return None
+
+
 def get_media(url: str, min_height: int) -> tuple[str, dict[str, Any]]:
     """Return (video_path, slim_info), downloading only if no cached copy is tall enough.
 
     The cache is shared by analyze_video_url and extract_video_frames, so the follow-up frame
     call an agent usually makes right after an analysis does not download the video again.
+    A local file (from normalize_source) is used in place.
     """
+    if is_local(url):
+        return url, {"title": Path(url).name, "extractor_key": "file", "_dari_cache": True}
     _start_janitor()
     entry = _cache_root() / hashlib.sha1(url.encode("utf-8")).hexdigest()[:16]
     with _lock_for(entry.name):
@@ -198,6 +254,54 @@ def get_media(url: str, min_height: int) -> tuple[str, dict[str, Any]]:
         slim = _prune_info(info)
         info_path.write_text(json.dumps(slim, ensure_ascii=False), encoding="utf-8")
         return str(video), {**slim, "_dari_cache": False}
+
+
+def _keyframe_at_or_before(path: str, sec: float) -> float:
+    import av
+
+    with av.open(path) as c:
+        vs = c.streams.video[0]
+        origin = float(vs.start_time * vs.time_base) if vs.start_time else 0.0
+        c.seek(int((sec + origin) / vs.time_base), stream=vs, backward=True, any_frame=False)
+        for frame in c.decode(vs):
+            return max(0.0, min(sec, float(frame.pts * vs.time_base) - origin))
+    return 0.0
+
+
+def cut_clip(path: str, start: float, end: float) -> tuple[str, float]:
+    """(clip path, clip start) for [start, end) of `path`, cached next to the downloads.
+
+    A stream copy (no re-encode: ~instant, where re-encoding 2 min of 720p took 52 s on 2 vCPUs)
+    must begin on a keyframe, so the clip starts at the keyframe at or before `start`, usually
+    0-5 s earlier; callers shift times by the returned start. Re-encodes only if the copy fails."""
+    import subprocess
+
+    st = os.stat(path)
+    begin = _keyframe_at_or_before(path, start)
+    key = hashlib.sha1(f"{path}|{st.st_size}|{st.st_mtime}|{begin:.3f}|{end:.2f}".encode("utf-8")).hexdigest()[:16]
+    root = _cache_root() / "clips"
+    root.mkdir(exist_ok=True)
+    copied, exact = root / f"{key}{Path(path).suffix.lower() or '.mp4'}", root / f"{key}.exact.mp4"
+
+    def ffmpeg(at: float, out: Path, codec: list[str]) -> None:
+        tmp = out.with_name("part_" + out.name)
+        subprocess.run(
+            ["ffmpeg", "-nostdin", "-y", "-v", "error", "-ss", f"{at:.3f}", "-i", path, "-t", f"{end - at:.3f}",
+             "-map", "0:v:0", "-map", "0:a:0?", *codec, str(tmp)],
+            check=True, capture_output=True,
+        )
+        os.replace(tmp, out)
+
+    with _lock_for("clip" + key):
+        for out, at in ((exact, start), (copied, begin)):
+            if out.exists() and out.stat().st_size > 0:
+                return str(out), at
+        try:  # +1 ms: -ss snaps to the keyframe at or before it, so land just past `begin`, not before it
+            ffmpeg(begin + 0.001, copied, ["-c", "copy", "-avoid_negative_ts", "make_zero"])
+            return str(copied), begin
+        except subprocess.CalledProcessError:  # odd container/codec: exact re-encode instead
+            ffmpeg(start, exact, ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-c:a", "aac"])
+            return str(exact), start
 
 
 def _ts(h: str | None, m: str, s: str, ms: str) -> float:

@@ -142,9 +142,11 @@ def condense(
     duration: float,
     platform_chapters: list[dict[str, Any]] | None = None,
     budget_tokens: int | None = None,
+    origin: float = 0.0,
 ) -> dict[str, Any] | None:
     """{"bab": [...], "kutipan_kunci": [...]} within ~budget_tokens of transcript text, or None
-    when there is too little speech to condense."""
+    when there is too little speech to condense. `origin` is where the analyzed range starts
+    (0 for a whole video); `duration` is where it ends."""
     sents = sentences(segments)
     if len(sents) < 8:
         return None
@@ -164,7 +166,7 @@ def condense(
                 titles[i] = ch.get("judul", "")
         cuts = sorted(set([0] + cuts))
     else:
-        cuts = segment_chapters(emb, starts, duration)
+        cuts = segment_chapters(emb, [s - origin for s in starts], duration - origin)
     bounds = list(zip(cuts, cuts[1:] + [len(sents)]))
 
     def line(i: int) -> str:
@@ -175,7 +177,7 @@ def condense(
     chapters, used = [], []
     for a, b in bounds:
         idx = list(range(a, b))
-        span = (sents[b - 1]["end"] - starts[a]) / duration
+        span = (sents[b - 1]["end"] - starts[a]) / max(1.0, duration - origin)
         share = max(2 * 60, int(digest_budget * span))  # tokens for this chapter, >= ~2 sentences
         centroid = emb[a:b].mean(0)
         relevance = emb[a:b] @ centroid

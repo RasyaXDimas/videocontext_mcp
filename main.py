@@ -37,6 +37,7 @@ from video_pipeline import (
     agent_view,
     analyze_video_url as run_video_pipeline,
     extract_frames_at_timestamps as run_extract_frames,
+    fit_to_budget,
     report_dir,
     report_tool,
     transcript_tool,
@@ -74,9 +75,13 @@ async def analyze_video_url(
     scene_threshold: float | None = None,
     periodic_interval_sec: float | None = None,
     max_keyframes: int | None = None,
+    start_sec: float | None = None,
+    end_sec: float | None = None,
+    token_budget: int | None = None,
     refresh: bool = False,
 ) -> list[mcp_types.TextContent | mcp_types.ImageContent]:
-    """Analyze a video from a URL (YouTube, X, Instagram, TikTok, public MP4) into context for an agent.
+    """Analyze a video from a URL (YouTube, X, Instagram, TikTok, public MP4) or a local video file
+    into context for an agent.
 
     Result: source metadata (title, description, date, tags, chapters, links), then a
     time-ordered 'timeline'; each scene contains 'detik' (seconds), 'teks_layar' (on-screen text, OCR),
@@ -88,13 +93,20 @@ async def analyze_video_url(
     call extract_video_frames with the 'detik' value (the video is already cached).
 
     Args:
-        url: Video URL (YouTube, X, Instagram, TikTok, or a public MP4 link).
+        url: Video URL (YouTube, X, Instagram, TikTok, or a public MP4 link), or an absolute path to a
+            local video file (mp4, mkv, mov, webm, ...) or to a folder holding one video. A .srt/.vtt
+            with the same name next to a local file is used instead of Whisper.
         language: Optional ISO-639-1 language code for Whisper (e.g. "id", "en"), or None for auto-detection.
         task: Whisper task: "transcribe" (default) or "translate" (translate to English).
         whisper_model: Override the Whisper model (e.g. "small", "medium", "turbo").
         scene_threshold: Override the OpenCV frame-difference threshold (default 22.0).
         periodic_interval_sec: Periodic sampling interval in seconds (default 2.0) to catch gradual animations.
         max_keyframes: Maximum number of large detail frames (default 6, grows for long videos); timestamped contact sheets covering every scene are attached on top.
+        start_sec: Analyze only from this second (with end_sec: one part of a long video, much faster).
+            All times in the result stay in source-video time.
+        end_sec: Analyze only up to this second (default: the end).
+        token_budget: Approximate token limit for the whole reply (text + images), e.g. 8000. The reply
+            is trimmed to fit (fewer images first, then shorter speech); see 'anggaran_token'.
         refresh: True = ignore the archive and re-analyze. Default False: a previous analysis
             for the same URL + parameters is returned instantly from the archive (kept even if the link goes dead).
     """
@@ -107,10 +119,14 @@ async def analyze_video_url(
         threshold=scene_threshold,
         periodic_interval_sec=periodic_interval_sec,
         max_base64_frames=max_keyframes,
+        start_sec=start_sec,
+        end_sec=end_sec,
         refresh=refresh,
     )
-
-    return _build_contents(agent_view(result), result.get("lampiran_gambar", []))
+    view, images = agent_view(result), result.get("lampiran_gambar", [])
+    if token_budget:
+        view, images = fit_to_budget(view, images, token_budget)
+    return _build_contents(view, images)
 
 
 @mcp.tool()
@@ -119,7 +135,7 @@ async def get_transcript_range(url: str, start_sec: float, end_sec: float) -> st
     analyze_video_url. Long videos only get chapter excerpts ('bab'); use this to read a chapter in full.
 
     Args:
-        url: The same video URL given to analyze_video_url.
+        url: The same video URL or file path given to analyze_video_url.
         start_sec: Start time in seconds (e.g. a chapter's 'mulai').
         end_sec: End time in seconds. Long ranges are cut on a line and end with
             '[... dipotong; lanjutkan dengan start_sec=X]': call again from X to read on.
@@ -135,7 +151,7 @@ async def search_transcript(url: str, query: str, top_k: int = 6) -> str:
     something was not said in a long video.
 
     Args:
-        url: The same video URL given to analyze_video_url.
+        url: The same video URL or file path given to analyze_video_url.
         query: What to look for, as a question or phrase.
         top_k: Number of passages to return (default 6).
     """
@@ -146,21 +162,32 @@ async def search_transcript(url: str, query: str, top_k: int = 6) -> str:
 @mcp.tool()
 async def extract_video_frames(
     url: str,
-    timestamps: list[float],
+    timestamps: list[float] | None = None,
     max_width: int = 960,
+    start_sec: float | None = None,
+    end_sec: float | None = None,
+    count: int = 6,
 ) -> list[mcp_types.TextContent | mcp_types.ImageContent]:
-    """Grab sharp image frames (up to 720p) at specific timestamps (in seconds) from a video URL without running Whisper or captioning. Useful for closely inspecting chart numbers, code, or slides at a given second.
+    """Grab sharp image frames (up to 720p) from a video URL or local file without running Whisper or
+    captioning: at given seconds (to read chart numbers, code or slides), or as a burst of `count`
+    evenly spaced frames between start_sec and end_sec (to follow motion, animation or scrolling).
 
     Args:
-        url: Video URL (YouTube, X, Instagram, TikTok, or a public MP4 link).
+        url: Video URL, or absolute path of a local video file.
         timestamps: List of times in seconds (maximum 10), e.g. [8.0, 9.5, 11.8].
         max_width: Maximum width of the output JPEG image in pixels (default 960).
+        start_sec: Burst start, used when timestamps is empty.
+        end_sec: Burst end.
+        count: Frames in the burst (2-10, default 6).
     """
     result = await asyncio.to_thread(
         run_extract_frames,
         url,
         timestamps,
         max_width=max_width,
+        start_sec=start_sec,
+        end_sec=end_sec,
+        count=count,
     )
     frames = result.get("frames", [])
     summary_payload = {
@@ -185,7 +212,7 @@ async def make_video_report(url: str, chapters: list[dict[str, str]] | None = No
     one {"judul": title, "ringkasan": your summary} per chapter, in the returned order.
 
     Args:
-        url: Video URL (the same one given to analyze_video_url).
+        url: Video URL or file path (the same one given to analyze_video_url).
         chapters: Optional titles and summaries you wrote, one per chapter, in order.
         refresh: True = re-analyze the video instead of using the archive.
     """
@@ -203,6 +230,8 @@ class AnalyzeRequest(BaseModel):
     scene_threshold: float | None = Field(default=None, description="Override the OpenCV frame-difference threshold")
     periodic_interval_sec: float | None = Field(default=None, description="Periodic sampling interval in seconds (default 2.0)")
     max_keyframes: int | None = Field(default=None, ge=0, le=16, description="Maximum number of attached Base64 images")
+    start_sec: float | None = Field(default=None, ge=0, description="Analyze only from this second")
+    end_sec: float | None = Field(default=None, gt=0, description="Analyze only up to this second")
     refresh: bool = Field(default=False, description="True = ignore the result archive and re-analyze")
 
 
@@ -226,6 +255,8 @@ def create_http_app() -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_fastapi_app: FastAPI):
+        # Serving over HTTP (also `uvicorn main:app`): local file paths only inside LOCAL_VIDEO_DIRS.
+        os.environ["VIDEOCTX_HTTP_MODE"] = "1"
         session_manager = getattr(mcp, "session_manager", None)
         if session_manager is not None:
             async with session_manager.run():
@@ -270,6 +301,8 @@ def create_http_app() -> FastAPI:
                 threshold=payload.scene_threshold,
                 periodic_interval_sec=payload.periodic_interval_sec,
                 max_base64_frames=payload.max_keyframes,
+                start_sec=payload.start_sec,
+                end_sec=payload.end_sec,
                 refresh=payload.refresh,
             )
         except ValueError as exc:

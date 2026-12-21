@@ -147,3 +147,46 @@ assert cd.transcript_range(segs, 0, 3).count("\n") == 2  # short range: no cut m
 lx = cd.lexical([{"text": "Dokter Tirta lulus 2012"}, {"text": "dia dokter juga"}], "kapan Tirta lulus?")
 assert lx[0] > lx[1] and lx[1] == 0
 print("range/lexical ok")
+
+# local files: path / file:// / one-video folder accepted, the rest refused with a useful error
+import os, tempfile
+from pathlib import Path
+import numpy as np
+_tmp = Path(tempfile.mkdtemp())
+(_tmp / "a.mp4").write_bytes(b"x")
+(_tmp / "a.srt").write_text("1\n00:00:01,000 --> 00:00:02,500\nhalo dunia\n", encoding="utf-8")
+assert ms.normalize_source("https://youtu.be/x") == "https://youtu.be/x"
+assert ms.normalize_source(str(_tmp / "a.mp4")) == str((_tmp / "a.mp4").resolve())
+assert ms.normalize_source((_tmp / "a.mp4").resolve().as_uri()) == str((_tmp / "a.mp4").resolve())
+assert ms.normalize_source(str(_tmp)) == str((_tmp / "a.mp4").resolve())  # folder with one video
+(_tmp / "b.mkv").write_bytes(b"x")
+for bad, why in ((str(_tmp), "a.mp4, b.mkv"), ("a.mp4", "absolute"), (str(_tmp / "a.srt"), "supported")):
+    try:
+        ms.normalize_source(bad)
+        raise AssertionError(bad)
+    except ValueError as e:
+        assert why in str(e), e
+os.environ["VIDEOCTX_HTTP_MODE"] = "1"  # HTTP mode: no local files unless LOCAL_VIDEO_DIRS allows them
+try:
+    ms.normalize_source(str(_tmp / "a.mp4")); raise AssertionError("http mode")
+except ValueError:
+    pass
+os.environ["LOCAL_VIDEO_DIRS"] = str(_tmp)
+assert ms.normalize_source(str(_tmp / "a.mp4")).endswith("a.mp4")
+del os.environ["VIDEOCTX_HTTP_MODE"], os.environ["LOCAL_VIDEO_DIRS"]
+assert ms.local_subtitles(str(_tmp / "a.mp4"))["segments"] == [{"start": 1.0, "end": 2.5, "text": "halo dunia"}]
+assert ms.get_media(str(_tmp / "a.mp4"), 720)[1]["title"] == "a.mp4"
+
+# token budget: images go first, then speech is shortened, then scenes thinned
+from utils import frame_to_compressed_base64 as _b64
+_img = lambda kind, t: {"jenis": kind, "waktu": f"00:{t:02d}", "detik": float(t), "base64": _b64(np.zeros((432, 768, 3), np.uint8), max_width=0)}
+_view = {"catatan_untuk_agent": [], "timeline": [{"detik": float(t), "gambar_terlampir": t == 5, "ucapan": "kata " * 80} for t in range(20)]}
+_imgs = [_img("contact_sheet", 0), _img("frame", 5)]
+v, im = vp.fit_to_budget(_view, _imgs, 100000)
+assert len(im) == 2 and v["anggaran_token"]["dipangkas"] == []
+v, im = vp.fit_to_budget(_view, _imgs, 3700)
+assert [i["jenis"] for i in im] == ["contact_sheet"] and not v["timeline"][5]["gambar_terlampir"], v["anggaran_token"]
+assert len(v["timeline"]) == 20 and v["anggaran_token"]["perkiraan"] <= 3700 and _view["timeline"][5]["gambar_terlampir"]
+v, im = vp.fit_to_budget(_view, _imgs, 600)
+assert im == [] and len(v["timeline"]) < 20 and v["timeline"][0]["ucapan"].endswith("...") and v["catatan_untuk_agent"]
+print("local/budget ok")

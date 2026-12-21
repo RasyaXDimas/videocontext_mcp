@@ -1,6 +1,6 @@
 # videocontext_mcp
 
-**Let AI agents watch videos.** An [MCP](https://modelcontextprotocol.io) server that turns a video URL (YouTube, X/Twitter, Instagram, TikTok, or a public MP4) into an agent-ready timeline: what is **on screen** (OCR, captions), what is **said** (platform subtitles or Whisper), and **timestamped keyframes** the agent can look at.
+**Let AI agents watch videos.** An [MCP](https://modelcontextprotocol.io) server that turns a video URL (YouTube, X/Twitter, Instagram, TikTok, or a public MP4) or a local video file into an agent-ready timeline: what is **on screen** (OCR, captions), what is **said** (platform subtitles or Whisper), and **timestamped keyframes** the agent can look at.
 
 Everything runs locally. No API keys, no cloud calls besides downloading the video.
 
@@ -8,6 +8,9 @@ Everything runs locally. No API keys, no cloud calls besides downloading the vid
 
 ## Features
 
+- **URLs or local files**: pass a link, or the absolute path of a video file (`mp4`, `mkv`, `mov`, `webm`, ...) or of a folder holding one. A `.srt`/`.vtt` with the same name next to the file replaces Whisper.
+- **Just the part you need**: `start_sec` / `end_sec` analyze one stretch of a long video (cut without re-encoding, so a 12-min part of a 51-min podcast takes ~30 s on a T4); all times stay in source-video time.
+- **Fits a token budget**: `token_budget` trims the reply (detail frames first, then contact sheets, long speech, every other scene) and reports what it dropped; the trimmed parts stay reachable through the other tools.
 - **One merged timeline**: each scene carries its on-screen text and the speech heard while it was on screen.
 - **Smart keyframes**: scene-cut detection + periodic sampling + final frame, deduplicated and ranked by change and text density. Long videos get proportionally more scenes.
 - **Token-cheap images**: a timestamped **contact sheet** shows every scene (16 per image, ~800 tokens), plus a few large detail frames picked for faces/close-ups, readable text and sharpness. Black/fade frames are never sent.
@@ -16,7 +19,7 @@ Everything runs locally. No API keys, no cloud calls besides downloading the vid
 - **Speech that skips the heavy work when it can**: uses the platform's own subtitles (manual or original-language ASR, never machine translations), and falls back to [faster-whisper](https://github.com/SYSTRAN/faster-whisper) with VAD and batched GPU decoding.
 - **Robust language detection**: when audio language ID is unsure, the title, description, and OCR text break the tie.
 - **Hallucination filtering**: drops non-speech / low-confidence / looping Whisper segments and reports transcript reliability.
-- **Zoom in later**: `extract_video_frames` grabs sharp frames at any second, reusing the cached download.
+- **Zoom in later**: `extract_video_frames` grabs sharp frames at any second, or a burst of evenly spaced frames across a short window (motion, animation, scrolling), reusing the cached download.
 - **Recap for people**: `make_video_report` writes one minimal HTML page per video: chapters with a short summary, a collage of each chapter's scenes (click a frame for its on-screen text, description and speech, step through to the end), and the full transcript with minute timestamps. Print it from a browser for a PDF.
 - **Long videos stay small**: past ~30 min of speech the transcript becomes chapters (platform chapters, or embedding-based topic segmentation) with verbatim key sentences picked by MMR, speaker labels (ECAPA x-vectors + spectral clustering, cut at word level) and key quotes: a 2.4 h podcast drops from ~39k to ~10k text tokens. `get_transcript_range` and `search_transcript` fetch the exact words on demand; with them an agent answered 30/30 test questions at ~1 call per question.
 - **Fast scan**: long videos are scanned on a 240p copy; only the chosen scenes are read at 720p (2.4 h podcast: 712 s -> 280 s on a T4).
@@ -48,7 +51,8 @@ flowchart TB
     client -- "tool calls" --> server
 
     subgraph src["media_source.py"]
-        ytdlp["yt-dlp download (≤720p)"]
+        ytdlp["yt-dlp download (≤720p)<br/>or local file"]
+        clip["ffmpeg stream-copy clip<br/>(start_sec / end_sec)"]
         proxy["ffmpeg 240p scan proxy"]
         subs["platform subtitles"]
         cache[("media cache<br/>TTL + size cap")]
@@ -79,6 +83,7 @@ flowchart TB
     t1 --> archive
     archive -- "miss" --> ytdlp --> cache
     ytdlp --> proxy --> scene --> ocr & cap & pick
+    ytdlp -. range .-> clip --> scene & whisper
     ytdlp --> subs
     subs -- "found" --> merge
     subs -- "none" --> whisper --> diar --> merge
@@ -100,7 +105,7 @@ Stage results are cached (audio per URL, full result per URL and settings), so r
 
 ### Hardware requirements
 
-Measured on Google Colab (Intel Xeon 2.2 GHz, 6 cores / 12 threads, 52 GB RAM, NVIDIA L4) on an 8-minute and a 20-minute English video, with Whisper forced (no platform subtitles). CPU tiers pin the process to N threads to emulate a smaller CPU: that matches the core count, not a laptop's clock or thermals, so treat the times as a guide. RAM and VRAM are measured peaks. Full method and raw numbers: [`docs/research/hardware-benchmark-2026-12-21.md`](docs/research/hardware-benchmark-2026-12-21.md).
+Measured on Google Colab (Intel Xeon 2.2 GHz, 6 cores / 12 threads, 52 GB RAM, NVIDIA L4) on an 8-minute and a 20-minute English video, with Whisper forced (no platform subtitles). CPU tiers pin the process to N threads to emulate a smaller CPU: that matches the core count, not a laptop's clock or thermals, so treat the times as a guide. RAM and VRAM are measured peaks.
 
 | Tier | Hardware | Settings | Peak RAM | Peak VRAM | Time per 10 min of video | WER* |
 |---|---|---|---|---|---|---|
@@ -209,13 +214,15 @@ curl -X POST http://localhost:8000/api/analyze \
 
 | Argument | Default | Description |
 |---|---|---|
-| `url` | required | Video URL |
+| `url` | required | Video URL, or absolute path of a local video file (or of a folder holding one video) |
 | `language` | auto | ISO-639-1 code (`"en"`, `"id"`, ...) to force the speech language |
 | `task` | `transcribe` | `translate` = English transcript |
 | `whisper_model` | from `.env` | e.g. `small`, `medium`, `turbo` |
 | `scene_threshold` | `22.0` | Frame-difference threshold for scene cuts |
 | `periodic_interval_sec` | `2.0` | Periodic sampling interval (catches gradual animations) |
 | `max_keyframes` | `6` | Large detail frames (grows with video length); contact sheets come on top |
+| `start_sec` / `end_sec` | whole video | Analyze only this stretch. The clip is cut without re-encoding, so it starts at the keyframe at or before `start_sec` (usually 0-5 s earlier; see `metadata.rentang`) |
+| `token_budget` | none | Approximate token limit for the whole reply (text + images); see `anggaran_token` |
 | `refresh` | `false` | Ignore the archive and re-analyze |
 
 Returns a JSON summary followed by labelled keyframe images. Output keys are in Indonesian:
@@ -246,16 +253,23 @@ Returns a JSON summary followed by labelled keyframe images. Output keys are in 
 | `keandalan_transkrip` | transcript reliability: `tinggi` (high), `sedang` (medium), `rendah` (low) |
 | `catatan_untuk_agent` | notes telling the agent what to trust |
 | `waktu_proses_detik` | processing time breakdown |
+| `rentang` | in `metadata` when `start_sec`/`end_sec` was given: the analyzed stretch |
+| `anggaran_token` | with `token_budget`: limit, estimated size and what was dropped |
 
 ### `extract_video_frames`
 
 | Argument | Default | Description |
 |---|---|---|
-| `url` | required | Video URL |
-| `timestamps` | required | Up to 10 seconds, e.g. `[8.0, 9.5, 11.8]` |
+| `url` | required | Video URL or local file path |
+| `timestamps` | | Up to 10 seconds, e.g. `[8.0, 9.5, 11.8]` |
+| `start_sec` / `end_sec` / `count` | / / `6` | Without `timestamps`: a burst of `count` (2-10) evenly spaced frames across the window |
 | `max_width` | `960` | Output JPEG width |
 
-Use it to read chart numbers, code, or slides between the keyframes.
+Use it to read chart numbers, code, or slides between the keyframes, or to follow motion frame by frame.
+
+### Local files
+
+In `stdio` mode the server runs as you, so any local video path works. In HTTP mode local paths are refused unless `LOCAL_VIDEO_DIRS` lists the folders allowed (anyone who can reach the port could otherwise read the server's disk). Chat clients do not pass an attached video file to MCP servers: give the agent the file's path instead (in Claude Code, drag the file into the terminal to paste its path).
 
 ### `make_video_report`
 
@@ -290,6 +304,8 @@ All settings are optional; see [`.env.example`](.env.example) for the full list.
 | `MEDIA_CACHE_TTL_MIN` / `MEDIA_CACHE_MAX_MB` | `60` / `2048` | Download cache lifetime and size |
 | `RESULT_STORE_DIR` | `.cache/results` | Permanent analysis archive |
 | `YTDLP_COOKIES_FILE` | | Cookies file for login-gated videos |
+| `LOCAL_VIDEO_DIRS` | | Folders local files may come from (`os.pathsep`-separated). Unset: any file in stdio mode, none in HTTP mode |
+| `LOCAL_SIDECAR` | `0` | `1` = also save each local file's result next to it as `<file>.videocontext.json`, so it travels with the video |
 
 ## Project structure
 

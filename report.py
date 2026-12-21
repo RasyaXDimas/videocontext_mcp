@@ -9,6 +9,7 @@ import bisect
 import json
 import re
 from html import escape
+from pathlib import Path
 from typing import Any
 
 from utils import format_timestamp
@@ -172,7 +173,7 @@ def build(result: dict[str, Any], chapters: list[dict[str, Any]]) -> str:
            f'<header id="top"><div class=eyebrow>Rekap video</div><h1>{escape(title)}</h1>'
            + (f"<div class=mut>{escape(by)}</div>" if by else "")
            + "<ul class=stats>" + "".join(f"<li><b>{v}</b> {k}</li>" for v, k in stats) + "</ul>"
-           + (f'<p><a class=btn href="{escape(url)}" target=_blank rel=noopener>▶ Tonton video asli</a></p>' if url else "")]
+           + (f'<p><a class=btn href="{escape(url if url.startswith("http") else Path(url).as_uri())}" target=_blank rel=noopener>▶ Tonton video asli</a></p>' if url else "")]
     if len(names) > 1:
         out.append('<nav aria-label="Daftar bab"><div class=bar>' + "".join(
             f'<a href="#bab{i + 1}" style="flex:{max(hi - lo, 1):.0f}" title="{i + 1:02d} · {escape(n)} ({format_timestamp(lo)})"></a>'
